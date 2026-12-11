@@ -1,0 +1,17 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Local SQLite database & generated circular PDFs
+*.db
+*.sqlite
+*.sqlite3
+circulars/
+
+# Python / pytest caches & virtualenvs
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/

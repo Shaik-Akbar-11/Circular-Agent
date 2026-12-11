@@ -2,7 +2,19 @@
 
 from __future__ import annotations
 
-from db import is_valid_email, normalize_email, parse_csv_emails, parse_emails
+import io
+
+import openpyxl
+import pytest
+
+from db import (
+    is_valid_email,
+    normalize_email,
+    parse_csv_emails,
+    parse_emails,
+    parse_excel_emails,
+    parse_recipient_file,
+)
 
 
 def test_parse_emails_mixed_separators_and_dedupe() -> None:
@@ -71,3 +83,44 @@ def test_normalize_and_is_valid_email() -> None:
     assert normalize_email("  <User@Example.COM> ") == "user@example.com"
     assert is_valid_email("user@example.com") is True
     assert is_valid_email("bad@domain") is False
+
+
+def test_parse_excel_emails_and_unified_file_dispatch() -> None:
+    wb = openpyxl.Workbook()
+    ws1 = wb.active
+    ws1.title = "Students"
+    ws1.append(["Name", "Email"])
+    ws1.append(["Alice", "Alice@College.EDU"])
+    ws1.append(["Bob", "bob@college.edu;alice@college.edu"])
+    ws1.append(["Charlie", "not-an-email"])
+
+    ws2 = wb.create_sheet("Faculty")
+    ws2.append(["Prof@College.EDU"])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    xlsx_bytes = buf.getvalue()
+
+    res_xlsx = parse_excel_emails(xlsx_bytes)
+    assert res_xlsx.valid == [
+        "alice@college.edu",
+        "bob@college.edu",
+        "prof@college.edu",
+    ]
+    assert res_xlsx.duplicate_count == 1
+    assert "not-an-email" in res_xlsx.invalid
+
+    assert parse_recipient_file(xlsx_bytes, "recipients.xlsx").valid == res_xlsx.valid
+    assert parse_recipient_file(b"email\nx@edu.in\n", "list.csv").valid == ["x@edu.in"]
+    txt_res = parse_recipient_file(
+        b"First@Edu.in, second@edu.in; bad-entry\nfirst@edu.in\n", "emails.txt"
+    )
+    assert txt_res.valid == ["first@edu.in", "second@edu.in"]
+    assert txt_res.duplicate_count == 1
+    assert txt_res.invalid == ["bad-entry"]
+
+    with pytest.raises(ValueError):
+        parse_recipient_file(b"dummy", "old.xls")
+
+    with pytest.raises(ValueError):
+        parse_recipient_file(b"dummy", "notes.pdf")

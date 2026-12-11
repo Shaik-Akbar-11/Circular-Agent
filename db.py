@@ -116,6 +116,63 @@ def parse_csv_emails(data: str | bytes) -> ParseResult:
     return _dedupe_and_classify(tokens)
 
 
+def parse_excel_emails(data: bytes) -> ParseResult:
+    """Extract, validate, normalize, and deduplicate emails from an Excel (.xlsx/.xlsm) file."""
+    if not data:
+        return ParseResult(valid=[], invalid=[], duplicate_count=0)
+
+    import openpyxl
+
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    except Exception as exc:
+        raise ValueError(f"Could not read Excel workbook: {exc}") from exc
+
+    tokens: list[str] = []
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            for row in ws.iter_rows(values_only=True):
+                for cell in row:
+                    if cell is None:
+                        continue
+                    stripped = str(cell).strip()
+                    if not stripped:
+                        continue
+                    if "@" in stripped and _SEPARATOR_RE.search(stripped):
+                        tokens.extend(
+                            part for part in _SEPARATOR_RE.split(stripped) if part
+                        )
+                    else:
+                        tokens.append(stripped)
+    finally:
+        wb.close()
+
+    return _dedupe_and_classify(tokens)
+
+
+def parse_recipient_file(data: bytes, filename: str) -> ParseResult:
+    """Parse recipient emails from Excel (.xlsx/.xlsm), CSV (.csv), or text (.txt) uploads."""
+    lower = (filename or "").strip().lower()
+    if lower.endswith((".xlsx", ".xlsm")):
+        return parse_excel_emails(data)
+    if lower.endswith(".csv"):
+        return parse_csv_emails(data)
+    if lower.endswith(".txt"):
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("latin-1", errors="replace")
+        return parse_emails(text)
+    if lower.endswith(".xls"):
+        raise ValueError(
+            "Legacy .xls binary format is not supported. Please save the file as .xlsx, .csv, or .txt."
+        )
+    raise ValueError(
+        "Unsupported file type. Please upload an Excel (.xlsx), CSV (.csv), or text (.txt) file."
+    )
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
 

@@ -27,7 +27,7 @@ from db import (
     get_send_recipients_log,
     get_sent_count_last_24h,
     load_session_state,
-    parse_csv_emails,
+    parse_recipient_file,
     save_session_state,
 )
 from emailer import ApprovalRequiredError, SendReport, create_approval_token, send_circular
@@ -134,6 +134,8 @@ def init_or_restore_session(config: AppConfig) -> None:
     st.session_state.setdefault("csv_recipients", [])
     st.session_state.setdefault("csv_invalid", [])
     st.session_state.setdefault("csv_duplicates", 0)
+    st.session_state.setdefault("_last_uploaded_file_sig", None)
+    st.session_state.setdefault("_last_sent_sig", None)
     st.session_state["api_error"] = None
     st.session_state["last_send_report"] = None
     st.session_state["last_turn_logs"] = []
@@ -158,6 +160,8 @@ def reset_session(config: AppConfig) -> None:
     st.session_state["csv_recipients"] = []
     st.session_state["csv_invalid"] = []
     st.session_state["csv_duplicates"] = 0
+    st.session_state["_last_uploaded_file_sig"] = None
+    st.session_state["_last_sent_sig"] = None
     st.session_state["api_error"] = None
     st.session_state["last_send_report"] = None
     st.session_state["last_turn_logs"] = []
@@ -508,7 +512,7 @@ def render_agent_page(config: AppConfig) -> None:
 
     render_page_header(
         "Circular Agent",
-        "Type a request on the left to draft a circular, upload your CSV file on the right, and click Send.",
+        "Type a request on the left to draft a circular, upload your Excel, CSV, or TXT file on the right, and click Send.",
     )
 
     if st.session_state.get("api_error"):
@@ -604,9 +608,9 @@ def render_agent_page(config: AppConfig) -> None:
                 persist_current_session(config.db_path)
             st.rerun()
 
-    # ---------------- RIGHT: PREVIEW + CSV UPLOAD + SEND ----------------
+    # ---------------- RIGHT: PREVIEW + FILE UPLOAD + SEND ----------------
     with preview_col:
-        st.markdown("### 2. Preview, Upload CSV & Send")
+        st.markdown("### 2. Preview, Upload Recipients & Send")
 
         with st.expander("Edit Subject & Body", expanded=False):
             edited_subject = st.text_input(
@@ -637,24 +641,46 @@ def render_agent_page(config: AppConfig) -> None:
             )
 
         with st.container(border=True):
-            uploaded_csv = st.file_uploader(
-                "Upload recipients CSV file",
-                type=["csv"],
+            uploaded_file = st.file_uploader(
+                "Upload recipients file (Excel .xlsx, CSV .csv, or TXT .txt)",
+                type=["xlsx", "xlsm", "csv", "txt"],
                 key="csv_recipients_uploader",
             )
-            if uploaded_csv is not None:
-                parsed_csv = parse_csv_emails(uploaded_csv.getvalue())
-                st.session_state["csv_recipients"] = parsed_csv.valid
-                st.session_state["csv_invalid"] = parsed_csv.invalid
-                st.session_state["csv_duplicates"] = parsed_csv.duplicate_count
+            if uploaded_file is not None:
+                file_sig = (uploaded_file.name, len(uploaded_file.getvalue()))
+                try:
+                    parsed_file = parse_recipient_file(
+                        uploaded_file.getvalue(), uploaded_file.name
+                    )
+                    st.session_state["csv_recipients"] = parsed_file.valid
+                    st.session_state["csv_invalid"] = parsed_file.invalid
+                    st.session_state["csv_duplicates"] = parsed_file.duplicate_count
+                    if file_sig != st.session_state.get("_last_uploaded_file_sig"):
+                        st.session_state["_last_uploaded_file_sig"] = file_sig
+                        st.session_state["send_locked"] = False
+                        if parsed_file.valid:
+                            st.session_state["pending_test_mode"] = False
+                            st.rerun()
+                except ValueError as exc:
+                    st.session_state["csv_recipients"] = []
+                    st.session_state["csv_invalid"] = []
+                    st.session_state["csv_duplicates"] = 0
+                    render_banner("error", "Invalid File", str(exc))
+            elif st.session_state.get("_last_uploaded_file_sig") is not None:
+                st.session_state["csv_recipients"] = []
+                st.session_state["csv_invalid"] = []
+                st.session_state["csv_duplicates"] = 0
+                st.session_state["_last_uploaded_file_sig"] = None
 
             csv_recipients: list[str] = st.session_state.get("csv_recipients", [])
             csv_invalid: list[str] = st.session_state.get("csv_invalid", [])
 
             if csv_recipients:
-                st.caption(f"✓ {len(csv_recipients)} valid email(s) ready from CSV.")
+                st.caption(f"✓ {len(csv_recipients)} valid email(s) ready from file.")
+                with st.expander(f"View {len(csv_recipients)} recipient email(s)", expanded=False):
+                    st.text("\n".join(csv_recipients))
             else:
-                st.caption("Upload a CSV file containing recipient emails.")
+                st.caption("Upload an Excel (.xlsx), CSV (.csv), or TXT (.txt) file containing recipient emails.")
 
             if csv_invalid:
                 st.caption(f"Ignored {len(csv_invalid)} non-email/invalid cell(s).")
@@ -673,25 +699,28 @@ def render_agent_page(config: AppConfig) -> None:
                     f"24h total will reach {sent_24h + planned} (Gmail limit is ~{DAILY_GMAIL_RECIPIENT_LIMIT}/day).",
                 )
 
-            if not test_mode and has_draft and csv_recipients:
-                st.checkbox(
-                    f"Confirm sending to {len(csv_recipients)} recipient(s) from CSV",
-                    key="real_send_confirmed",
-                )
+            current_sig = (edited_subject, edited_body, tuple(csv_recipients), test_mode)
+            if st.session_state.get("send_locked") and current_sig != st.session_state.get("_last_sent_sig"):
+                st.session_state["send_locked"] = False
 
             disable_reason: str | None = None
             if not has_draft:
                 disable_reason = "Send a prompt in Chat first to generate a draft."
             elif st.session_state.get("send_locked", False):
-                disable_reason = "Already sent — edit the draft or click New circular."
+                disable_reason = "Already sent — edit the draft, upload a new file, or click New circular."
             elif not test_mode and len(csv_recipients) == 0:
-                disable_reason = "Upload a CSV file with valid emails (or enable Test mode)."
-            elif not test_mode and not st.session_state.get("real_send_confirmed", False):
-                disable_reason = "Tick the confirmation box above to send."
+                disable_reason = "Upload an Excel (.xlsx), CSV (.csv), or TXT (.txt) file with valid emails (or enable Test mode)."
 
             can_send = disable_reason is None
+            btn_label = (
+                "Send Test Circular"
+                if test_mode
+                else f"Send Circular to {len(csv_recipients)} recipient(s)"
+                if csv_recipients
+                else "Send Circular"
+            )
             send_clicked = st.button(
-                "Send Circular",
+                btn_label,
                 type="primary",
                 disabled=not can_send,
                 use_container_width=True,
@@ -702,6 +731,7 @@ def render_agent_page(config: AppConfig) -> None:
 
             if send_clicked and can_send:
                 st.session_state["send_locked"] = True
+                st.session_state["_last_sent_sig"] = current_sig
                 persist_current_session(config.db_path)
 
                 approval_token = create_approval_token(
@@ -732,8 +762,10 @@ def render_agent_page(config: AppConfig) -> None:
                     st.session_state["last_send_report"] = report
                     st.toast("Circular sent!")
                 except (ApprovalRequiredError, ValueError) as exc:
+                    st.session_state["send_locked"] = False
                     render_banner("error", "Send Failed", str(exc))
                 except Exception as exc:
+                    st.session_state["send_locked"] = False
                     logger.exception("Unexpected error during circular send")
                     render_banner("error", "SMTP Error", str(exc))
 

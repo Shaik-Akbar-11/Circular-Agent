@@ -84,8 +84,8 @@ def test_agent_prompt_shows_preview_and_csv_send_flow(
 
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
-    monkeypatch.setenv("GMAIL_ADDRESS", "sender@gmail.com")
-    monkeypatch.setenv("GMAIL_APP_PASSWORD", "abcd efgh ijkl mnop")
+    monkeypatch.setenv("BREVO_API_KEY", "brevo-dummy-key")
+    monkeypatch.setenv("BREVO_SENDER_EMAIL", "sender@gmail.com")
     monkeypatch.setenv("CIRCULAR_DB_PATH", str(db_path))
     monkeypatch.setenv("CIRCULAR_OUTPUT_DIR", str(circulars_dir))
     monkeypatch.setenv("STREAMLIT_BROWSER_GATHER_USAGE_STATS", "false")
@@ -214,8 +214,8 @@ def test_dashboard_sent_only_and_dark_theme_toggle(
 
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
-    monkeypatch.setenv("GMAIL_ADDRESS", "sender@gmail.com")
-    monkeypatch.setenv("GMAIL_APP_PASSWORD", "abcd efgh ijkl mnop")
+    monkeypatch.setenv("BREVO_API_KEY", "brevo-dummy-key")
+    monkeypatch.setenv("BREVO_SENDER_EMAIL", "sender@gmail.com")
     monkeypatch.setenv("CIRCULAR_DB_PATH", str(db_path))
     monkeypatch.setenv("CIRCULAR_OUTPUT_DIR", str(circulars_dir))
     monkeypatch.setenv("STREAMLIT_BROWSER_GATHER_USAGE_STATS", "false")
@@ -263,29 +263,25 @@ def test_excel_recipients_enable_send_button_and_send_to_all_emails(
 
     monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
     monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
-    monkeypatch.setenv("GMAIL_ADDRESS", "sender@gmail.com")
-    monkeypatch.setenv("GMAIL_APP_PASSWORD", "abcd efgh ijkl mnop")
+    monkeypatch.setenv("BREVO_API_KEY", "brevo-dummy-key")
+    monkeypatch.setenv("BREVO_SENDER_EMAIL", "sender@gmail.com")
     monkeypatch.setenv("CIRCULAR_DB_PATH", str(db_path))
     monkeypatch.setenv("CIRCULAR_OUTPUT_DIR", str(circulars_dir))
     monkeypatch.setenv("STREAMLIT_BROWSER_GATHER_USAGE_STATS", "false")
 
-    sent_envelopes: list[list[str]] = []
+    sent_payloads: list[dict[str, Any]] = []
 
-    class _FakeSMTP:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            pass
+    class _FakeBrevoResp:
+        status_code = 201
 
-        def login(self, *args: Any, **kwargs: Any) -> None:
-            return None
+        def json(self) -> dict[str, Any]:
+            return {"messageId": "<ui-ok@brevo>"}
 
-        def send_message(self, msg: Any, from_addr: str = "", to_addrs: list[str] | None = None) -> dict[str, Any]:
-            sent_envelopes.append(list(to_addrs or []))
-            return {}
+    def _fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: int) -> _FakeBrevoResp:
+        sent_payloads.append(json)
+        return _FakeBrevoResp()
 
-        def quit(self) -> None:
-            return None
-
-    monkeypatch.setattr("emailer.smtplib.SMTP_SSL", _FakeSMTP)
+    monkeypatch.setattr("emailer.requests.post", _fake_post)
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -314,4 +310,9 @@ def test_excel_recipients_enable_send_button_and_send_to_all_emails(
 
     send_btn.click().run()
     assert not at.exception
-    assert sent_envelopes == [["student1@college.edu", "student2@college.edu", "student3@college.edu"]]
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["bcc"] == [
+        {"email": "student1@college.edu"},
+        {"email": "student2@college.edu"},
+        {"email": "student3@college.edu"},
+    ]

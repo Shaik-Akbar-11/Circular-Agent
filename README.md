@@ -1,14 +1,14 @@
 # Circular Agent
 
-A production-quality Streamlit + Gemini (`google-genai`) AI agent web application for drafting formal college circulars, previewing/editing them, generating A4 PDFs, and safely emailing saved recipient groups via Gmail SMTP over SSL with an explicit single-use HMAC human approval gate.
+A Streamlit + Gemini (`google-genai`) AI agent web application for drafting formal college circulars, previewing/editing them, generating A4 PDFs, and emailing recipients extracted from Excel (`.xlsx`), CSV (`.csv`), or text (`.txt`) files via the **Brevo Transactional Email HTTPS API** (`https://api.brevo.com/v3/smtp/email`) with an explicit single-use HMAC human approval gate.
 
 ## Features
 
 - **Manual tool-calling Gemini loop (`google-genai`)**: Automatic function calling is disabled (`AutomaticFunctionCallingConfig(disable=True)`) with `FunctionCallingConfigMode.AUTO` and a 12-step per-turn cap.
-- **Persistent SQLite state**: Chat history (`google.genai.types.Content`), current draft, selected groups, paused `ask_user` state, saved recipients/groups, and send logs all persist in SQLite across browser refreshes.
+- **Persistent SQLite state**: Chat history (`google.genai.types.Content`), current draft, paused `ask_user` state, and send history all persist in SQLite across browser refreshes.
 - **Single-use HMAC approval gate**: `send_circular` cannot be called by the AI model and raises `ApprovalRequiredError` unless given a valid, unused HMAC token bound to the exact subject, body, sorted recipients, and test-mode flag.
-- **Safe BCC delivery + PDF attachment**: Emails are sent from and addressed to `GMAIL_ADDRESS`, with recipients passed only in the SMTP envelope (`to_addrs`) and no `Bcc` header. Batches of 50 with a 2-second delay, per-address refusal logging, and single-address retry on full-batch failure.
-- **Test mode ON by default**: Sends only to `GMAIL_ADDRESS` and logs sends as test runs until deliberately turned off with an explicit real-send confirmation.
+- **Brevo HTTPS API delivery + PDF attachment**: Sends over HTTPS (`443`, compatible with Render Free) with privacy-preserving `bcc` for multi-recipient dispatches, base64 PDF attachment, batches of 50 with a 2-second delay, one-by-one retry if a batch fails, and full audit logging even on delivery failures.
+- **Light & Dark themes + Test mode**: Toggleable Light/Dark UI themes and Test mode (sends only to your verified sender email until a recipient file is uploaded or Test mode is unchecked).
 
 ## Setup
 
@@ -29,40 +29,33 @@ pip install -r requirements.txt
 1. Go to [Google AI Studio](https://aistudio.google.com/) and create an API key.
 2. Keep `GEMINI_MODEL=gemini-2.5-flash` (default).
 
-### 3. Create a Gmail App Password
+### 3. Configure Brevo (HTTPS Transactional Email)
 
-Gmail requires an **App Password** (not your normal account password) for SMTP:
+1. Create a free [Brevo](https://www.brevo.com/) account.
+2. Verify your sender email under **Senders, Domains & Dedicated IPs -> Senders**.
+3. Generate an API v3 key under **SMTP & API -> API Keys**.
 
-1. Enable **2-Step Verification** on your Google Account (`myaccount.google.com` -> Security).
-2. Visit **Security -> 2-Step Verification -> App passwords** (or search "App passwords" in Google Account search).
-3. Create a new app password (e.g. named `Circular Agent`).
-4. Copy the 16-character password (spaces are stripped automatically by `config.py`).
+### 4. Environment Variables (`.env` or Render)
 
-### 4. Configure `.env`
+Copy `.env.example` to `.env` for local runs, or configure the following environment variables in Render:
 
-Copy `.env.example` to `.env` and fill in your credentials:
-
-```bash
-cp .env.example .env
-```
-
-Required variables:
-
-- `GEMINI_API_KEY`: Your Gemini API key
-- `GEMINI_MODEL`: Default `gemini-2.5-flash`
-- `GMAIL_ADDRESS`: Sender Gmail address (e.g. `cyberidiot09@gmail.com`)
-- `GMAIL_APP_PASSWORD`: 16-character Gmail App Password
+- `GEMINI_API_KEY`: Your Gemini API key (**required**)
+- `GEMINI_MODEL`: Model name (optional, default `gemini-2.5-flash`)
+- `BREVO_API_KEY`: Your Brevo API v3 key (**required**)
+- `BREVO_SENDER_EMAIL`: Verified Brevo sender email address (**required**, or falls back to `GMAIL_ADDRESS`)
+- `BREVO_SENDER_NAME`: Display name for sender (optional, default `Circular Agent`)
+- `GMAIL_ADDRESS`: Legacy sender fallback if `BREVO_SENDER_EMAIL` is not set
 - `APPROVAL_SECRET`: Optional HMAC secret (auto-generated per process if blank)
 
 ## Running Tests & Launching the App
 
 ```bash
 pytest -v
-streamlit run app.py
+python -m streamlit run app.py
 ```
 
 ## Known Limitations
 
-- **Later email bounces are not detected**: `"Sent"` in the delivery report and History page means Gmail's SMTP server accepted the message; asynchronous bounce-back emails arriving later in the sender's inbox are not tracked.
-- **Free Gmail daily sending limit**: Standard Gmail accounts allow roughly **500 recipients per rolling 24-hour window**. The app tracks 24-hour recipient counts in SQLite and warns when approaching or exceeding 500.
+- **Later email bounces are not detected**: `"Sent"` in the Dashboard means Brevo accepted the email via API; asynchronous bounce events must be checked in Brevo's transactional logs.
+- **Brevo free tier daily limit**: Free Brevo accounts allow up to **300 emails per day** (the app tracks 24-hour recipient counts in SQLite and warns at 250+).
 - **Built-in PDF font character set**: `fpdf2` uses the built-in Helvetica font (Latin-1). Common punctuation (`—`, `–`, smart quotes, bullets, ellipsis) is mapped cleanly to ASCII equivalents, while unsupported characters (such as emojis) are replaced with `?`.

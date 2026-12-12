@@ -32,33 +32,42 @@ from db import (
 )
 
 
-def test_config_validation_and_space_stripping(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_config_validation_brevo_and_gmail_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     monkeypatch.setenv("GEMINI_MODEL", "")
-    monkeypatch.setenv("GMAIL_ADDRESS", "Sender@Gmail.com")
-    monkeypatch.setenv("GMAIL_APP_PASSWORD", "abcd efgh ijkl mnop")
+    monkeypatch.setenv("BREVO_API_KEY", "xkeysib-secret-123")
+    monkeypatch.setenv("BREVO_SENDER_EMAIL", "Sender@College.EDU")
+    monkeypatch.delenv("GMAIL_APP_PASSWORD", raising=False)
     monkeypatch.delenv("APPROVAL_SECRET", raising=False)
 
     cfg = load_config(load_dotenv_file=False)
     assert cfg.gemini_model == "gemini-2.5-flash"
-    assert cfg.gmail_address == "sender@gmail.com"
-    assert cfg.gmail_app_password == "abcdefghijklmnop"
+    assert cfg.sender_email == "sender@college.edu"
+    assert cfg.gmail_address == "sender@college.edu"
+    assert cfg.brevo_api_key == "xkeysib-secret-123"
     assert len(cfg.approval_secret) >= 32
     assert "test-key" not in repr(cfg)
-    assert "abcdefghijklmnop" not in repr(cfg)
+    assert "xkeysib-secret-123" not in repr(cfg)
+
+    # Falls back to GMAIL_ADDRESS if BREVO_SENDER_EMAIL is omitted
+    monkeypatch.delenv("BREVO_SENDER_EMAIL", raising=False)
+    monkeypatch.setenv("GMAIL_ADDRESS", "LegacySender@Gmail.com")
+    cfg_fallback = load_config(load_dotenv_file=False)
+    assert cfg_fallback.sender_email == "legacysender@gmail.com"
 
 
-def test_config_missing_or_short_password_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_config_missing_or_invalid_brevo_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.setenv("GMAIL_ADDRESS", "bad-email")
-    monkeypatch.setenv("GMAIL_APP_PASSWORD", "short")
+    monkeypatch.delenv("BREVO_API_KEY", raising=False)
+    monkeypatch.setenv("BREVO_SENDER_EMAIL", "bad-email")
 
     with pytest.raises(ConfigError) as exc_info:
         load_config(load_dotenv_file=False)
     msg = str(exc_info.value)
     assert "GEMINI_API_KEY" in msg
-    assert "GMAIL_ADDRESS" in msg
-    assert "GMAIL_APP_PASSWORD" in msg
+    assert "BREVO_API_KEY" in msg
+    assert "BREVO_SENDER_EMAIL" in msg
+    assert "GMAIL_APP_PASSWORD" not in msg
 
 
 def test_group_and_recipient_crud(tmp_path: Path) -> None:

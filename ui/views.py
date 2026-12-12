@@ -45,8 +45,8 @@ from ui.theme import (
 
 logger = logging.getLogger(__name__)
 
-DAILY_GMAIL_RECIPIENT_LIMIT = 500
-DAILY_WARNING_THRESHOLD = 400
+DAILY_RECIPIENT_LIMIT = 300
+DAILY_WARNING_THRESHOLD = 250
 DASHBOARD_PAGE_SIZE = 10
 
 
@@ -251,7 +251,7 @@ def _render_top_bar(config: AppConfig, *, apply_pending: bool = False) -> None:
     injected_dark = bool(st.session_state.get("_injected_dark_mode", False))
     toggled_dark, new_clicked = render_top_status_bar(
         test_mode=test_mode,
-        sender_address=config.gmail_address,
+        sender_address=config.sender_email,
         dark_mode=injected_dark,
     )
     if toggled_dark != injected_dark:
@@ -480,7 +480,7 @@ def _render_delivery_report(report: SendReport) -> None:
         render_banner(
             "success",
             f"{mode_label} Sent",
-            f"{report.sent_count}/{report.recipient_count} accepted by Gmail SMTP. "
+            f"{report.sent_count}/{report.recipient_count} accepted by Brevo. "
             "Check the Dashboard to view it.",
         )
     elif report.status == "partial":
@@ -490,13 +490,18 @@ def _render_delivery_report(report: SendReport) -> None:
             f"{report.sent_count} sent, {report.failed_count} failed.",
         )
     else:
+        first_err = (
+            report.failed_recipients[0]["error_reason"]
+            if report.failed_recipients
+            else "Unknown delivery error."
+        )
         render_banner(
             "error",
             f"{mode_label} Failed",
-            "0 accepted. Check your Gmail App Password or recipient emails.",
+            f"0 accepted by Brevo ({first_err}). Check your BREVO_API_KEY, verified sender email, or recipient addresses.",
         )
     st.caption(
-        "Note: 'Sent' means Gmail accepted the email; later bounces cannot be detected."
+        "Note: 'Sent' means Brevo accepted the email for delivery; later bounces cannot be detected here."
     )
     if report.failed_recipients:
         st.dataframe(report.failed_recipients, width="stretch", hide_index=True)
@@ -686,7 +691,7 @@ def render_agent_page(config: AppConfig) -> None:
                 st.caption(f"Ignored {len(csv_invalid)} non-email/invalid cell(s).")
 
             test_mode = st.checkbox(
-                f"Test mode (send only to {config.gmail_address})",
+                f"Test mode (send only to {config.sender_email})",
                 key="test_mode_checkbox",
             )
 
@@ -696,7 +701,7 @@ def render_agent_page(config: AppConfig) -> None:
                 render_banner(
                     "warning",
                     "Daily Limit Warning",
-                    f"24h total will reach {sent_24h + planned} (Gmail limit is ~{DAILY_GMAIL_RECIPIENT_LIMIT}/day).",
+                    f"24h total will reach {sent_24h + planned} (Brevo free tier limit is {DAILY_RECIPIENT_LIMIT} emails/day).",
                 )
 
             current_sig = (edited_subject, edited_body, tuple(csv_recipients), test_mode)
@@ -760,14 +765,17 @@ def render_agent_page(config: AppConfig) -> None:
                     )
                     progress_bar.progress(100, text="Done")
                     st.session_state["last_send_report"] = report
-                    st.toast("Circular sent!")
+                    if report.sent_count > 0:
+                        st.toast("Circular sent!")
+                    else:
+                        st.toast("Delivery failed — see error details.")
                 except (ApprovalRequiredError, ValueError) as exc:
                     st.session_state["send_locked"] = False
                     render_banner("error", "Send Failed", str(exc))
                 except Exception as exc:
                     st.session_state["send_locked"] = False
                     logger.exception("Unexpected error during circular send")
-                    render_banner("error", "SMTP Error", str(exc))
+                    render_banner("error", "Email Delivery Error", str(exc))
 
             if st.session_state.get("last_send_report") is not None:
                 _render_delivery_report(st.session_state["last_send_report"])

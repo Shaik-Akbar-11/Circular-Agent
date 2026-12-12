@@ -69,8 +69,8 @@ def _make_config(tmp_path: Path) -> AppConfig:
     return AppConfig(
         gemini_api_key="dummy-key",
         gemini_model="gemini-2.5-flash",
-        gmail_address="sender@gmail.com",
-        gmail_app_password="abcdefghijklmnop",
+        brevo_api_key="brevo-dummy-key",
+        sender_email="sender@gmail.com",
         approval_secret="agent-test-secret",
         db_path=db_path,
         circulars_dir=tmp_path / "circulars",

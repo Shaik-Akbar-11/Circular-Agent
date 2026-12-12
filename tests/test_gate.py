@@ -12,12 +12,15 @@ from db import init_db
 from emailer import ApprovalRequiredError, create_approval_token, send_circular
 
 
-class _NoopSMTP:
-    def send_message(self, msg: Any, from_addr: str = "", to_addrs: list[str] | None = None) -> dict[str, Any]:
-        return {}
+class _FakeHttpResp:
+    status_code = 201
 
-    def quit(self) -> None:
-        return None
+    def json(self) -> dict[str, Any]:
+        return {"messageId": "<ok@brevo>"}
+
+
+def _noop_post(*args: Any, **kwargs: Any) -> _FakeHttpResp:
+    return _FakeHttpResp()
 
 
 def _make_config(tmp_path: Path) -> AppConfig:
@@ -26,8 +29,8 @@ def _make_config(tmp_path: Path) -> AppConfig:
     return AppConfig(
         gemini_api_key="dummy-key",
         gemini_model="gemini-2.5-flash",
-        gmail_address="sender@gmail.com",
-        gmail_app_password="abcdefghijklmnop",
+        brevo_api_key="brevo-dummy-key",
+        sender_email="sender@gmail.com",
         approval_secret="super-secret-hmac-key",
         db_path=db_path,
         circulars_dir=tmp_path / "circulars",
@@ -45,7 +48,7 @@ def test_send_circular_rejects_missing_or_malformed_token(tmp_path: Path) -> Non
             None,
             is_test=False,
             config=cfg,
-            smtp_factory=lambda *_: _NoopSMTP(),
+            request_fn=_noop_post,
         )
 
     with pytest.raises(ApprovalRequiredError):
@@ -56,7 +59,7 @@ def test_send_circular_rejects_missing_or_malformed_token(tmp_path: Path) -> Non
             "forged.token",
             is_test=False,
             config=cfg,
-            smtp_factory=lambda *_: _NoopSMTP(),
+            request_fn=_noop_post,
         )
 
 
@@ -80,7 +83,7 @@ def test_send_circular_rejects_tampered_content_or_recipients(tmp_path: Path) ->
             token,
             is_test=False,
             config=cfg,
-            smtp_factory=lambda *_: _NoopSMTP(),
+            request_fn=_noop_post,
         )
 
     # Body modified after approval
@@ -92,7 +95,7 @@ def test_send_circular_rejects_tampered_content_or_recipients(tmp_path: Path) ->
             token,
             is_test=False,
             config=cfg,
-            smtp_factory=lambda *_: _NoopSMTP(),
+            request_fn=_noop_post,
         )
 
     # Recipient list modified after approval
@@ -104,7 +107,7 @@ def test_send_circular_rejects_tampered_content_or_recipients(tmp_path: Path) ->
             token,
             is_test=False,
             config=cfg,
-            smtp_factory=lambda *_: _NoopSMTP(),
+            request_fn=_noop_post,
         )
 
     # Test-mode flag modified after approval
@@ -116,7 +119,7 @@ def test_send_circular_rejects_tampered_content_or_recipients(tmp_path: Path) ->
             token,
             is_test=True,
             config=cfg,
-            smtp_factory=lambda *_: _NoopSMTP(),
+            request_fn=_noop_post,
         )
 
 
@@ -139,7 +142,7 @@ def test_send_circular_token_is_single_use(tmp_path: Path) -> None:
         token,
         is_test=False,
         config=cfg,
-        smtp_factory=lambda *_: _NoopSMTP(),
+        request_fn=_noop_post,
     )
     assert report.sent_count == 2
 
@@ -152,5 +155,5 @@ def test_send_circular_token_is_single_use(tmp_path: Path) -> None:
             token,
             is_test=False,
             config=cfg,
-            smtp_factory=lambda *_: _NoopSMTP(),
+            request_fn=_noop_post,
         )

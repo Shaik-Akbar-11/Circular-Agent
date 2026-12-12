@@ -1,18 +1,19 @@
-"""Approval gate and Gmail SMTP-over-SSL email sender."""
+"""Approval gate and Brevo Transactional Email HTTPS API sender."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import logging
 import secrets
-import smtplib
 import time
 from dataclasses import dataclass
-from email.message import EmailMessage
 from pathlib import Path
 from typing import Any, Callable
+
+import requests
 
 from config import AppConfig, load_config
 from db import consume_token, init_db, normalize_email, record_send
@@ -20,8 +21,8 @@ from pdf import generate_circular_pdf
 
 logger = logging.getLogger(__name__)
 
-SMTP_HOST = "smtp.gmail.com"
-SMTP_PORT = 465
+BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
+REQUEST_TIMEOUT_SECONDS = 30
 BATCH_SIZE = 50
 BATCH_DELAY_SECONDS = 2.0
 
@@ -63,7 +64,9 @@ def _build_hmac_payload(
         "recipients": _canonical_recipients(recipients),
         "is_test": bool(is_test),
     }
-    return json.dumps(payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return json.dumps(
+        payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False
+    ).encode("utf-8")
 
 
 def create_approval_token(
@@ -102,35 +105,90 @@ def verify_approval_token(
     return hmac.compare_digest(provided_sig, expected_sig)
 
 
-def _build_email_message(
+def _build_brevo_payload(
     *,
-    sender_address: str,
+    sender_email: str,
+    sender_name: str,
+    recipients_batch: list[str],
     subject: str,
     body: str,
-    pdf_bytes: bytes,
+    pdf_b64: str,
     pdf_filename: str,
-) -> EmailMessage:
-    """Build plain-text MIME message with PDF attachment and NO Bcc header."""
-    msg = EmailMessage()
-    msg["From"] = sender_address
-    msg["To"] = sender_address
-    msg["Subject"] = subject
-    msg.set_content(body)
-    msg.add_attachment(
-        pdf_bytes,
-        maintype="application",
-        subtype="pdf",
-        filename=pdf_filename,
-    )
-    return msg
+    is_test: bool,
+) -> dict[str, Any]:
+    """Build a Brevo v3 transactional email JSON payload with PDF attachment.
+
+    For multi-recipient live sends, receivers are placed in `bcc` with `to`
+    addressed to `sender_email` so recipients cannot see each other's emails.
+    """
+    payload: dict[str, Any] = {
+        "sender": {"name": sender_name, "email": sender_email},
+        "subject": subject,
+        "textContent": body,
+        "attachment": [{"content": pdf_b64, "name": pdf_filename}],
+    }
+
+    if is_test:
+        payload["to"] = [{"email": sender_email}]
+    elif len(recipients_batch) == 1:
+        payload["to"] = [{"email": recipients_batch[0]}]
+    else:
+        payload["to"] = [{"email": sender_email}]
+        bcc_list = [{"email": addr} for addr in recipients_batch if addr != sender_email]
+        if bcc_list:
+            payload["bcc"] = bcc_list
+
+    return payload
 
 
-def _open_smtp_connection(
-    sender_address: str, app_password: str
-) -> smtplib.SMTP_SSL:
-    server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30)
-    server.login(sender_address, app_password)
-    return server
+def _extract_brevo_error(response: Any) -> str:
+    """Extract a safe, human-readable error message from a non-2xx Brevo response."""
+    status_code = getattr(response, "status_code", "unknown")
+    detail = ""
+    try:
+        data = response.json()
+        if isinstance(data, dict):
+            code = data.get("code", "")
+            msg = data.get("message", "")
+            detail = f"{code}: {msg}".strip(": ")
+    except Exception:
+        detail = (getattr(response, "text", "") or "")[:300].strip()
+
+    if detail:
+        return f"Brevo API HTTP {status_code}: {detail}"
+    return f"Brevo API HTTP {status_code}"
+
+
+def _send_brevo_request(
+    *,
+    post_fn: Callable[..., Any],
+    api_key: str,
+    payload: dict[str, Any],
+) -> tuple[bool, str | None]:
+    """POST one email payload to Brevo HTTPS API; returns (ok, error_reason)."""
+    headers = {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "api-key": api_key,
+    }
+    try:
+        resp = post_fn(
+            BREVO_API_URL,
+            headers=headers,
+            json=payload,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+    except requests.Timeout:
+        return False, f"Brevo API request timed out after {REQUEST_TIMEOUT_SECONDS}s."
+    except requests.RequestException as exc:
+        return False, f"Brevo API network error ({type(exc).__name__}): {exc}"
+    except Exception as exc:
+        return False, f"Brevo API error ({type(exc).__name__}): {exc}"
+
+    status_code = getattr(resp, "status_code", 0)
+    if 200 <= status_code < 300:
+        return True, None
+    return False, _extract_brevo_error(resp)
 
 
 def send_circular(
@@ -141,13 +199,13 @@ def send_circular(
     *,
     is_test: bool = True,
     config: AppConfig | None = None,
-    smtp_factory: Callable[[str, str], Any] | None = None,
+    request_fn: Callable[..., Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     progress_callback: Callable[[int, int], None] | None = None,
 ) -> SendReport:
-    """Send circular email with PDF attachment after validating & consuming approval token.
+    """Send circular email with PDF attachment via Brevo HTTPS API after approval gate.
 
-    This function is NOT model-visible and enforces the HMAC approval gate.
+    This function is NOT model-visible and enforces the single-use HMAC approval gate.
     """
     cfg = config or load_config()
     init_db(cfg.db_path)
@@ -176,9 +234,7 @@ def send_circular(
         )
 
     effective_recipients = (
-        [cfg.gmail_address]
-        if is_test
-        else _canonical_recipients(recipients)
+        [cfg.sender_email] if is_test else _canonical_recipients(recipients)
     )
     if not effective_recipients:
         raise ValueError("At least one valid recipient is required.")
@@ -188,16 +244,9 @@ def send_circular(
         body=clean_body,
         output_dir=cfg.circulars_dir,
     )
-    pdf_bytes = pdf_path.read_bytes()
-    msg = _build_email_message(
-        sender_address=cfg.gmail_address,
-        subject=clean_subject,
-        body=clean_body,
-        pdf_bytes=pdf_bytes,
-        pdf_filename=pdf_path.name,
-    )
+    pdf_b64 = base64.b64encode(pdf_path.read_bytes()).decode("ascii")
 
-    connect = smtp_factory or _open_smtp_connection
+    post_fn = request_fn or requests.post
     total = len(effective_recipients)
     completed = 0
     recipient_results: list[dict[str, Any]] = []
@@ -207,112 +256,77 @@ def send_circular(
         for i in range(0, total, BATCH_SIZE)
     ]
 
-    server = None
-    try:
-        server = connect(cfg.gmail_address, cfg.gmail_app_password)
-        for batch_idx, batch in enumerate(batches):
-            if batch_idx > 0:
-                sleep_fn(BATCH_DELAY_SECONDS)
+    for batch_idx, batch in enumerate(batches):
+        if batch_idx > 0:
+            sleep_fn(BATCH_DELAY_SECONDS)
 
-            batch_failed_completely = False
-            refused: dict[str, Any] = {}
-            try:
-                refused = server.send_message(
-                    msg, from_addr=cfg.gmail_address, to_addrs=batch
-                ) or {}
-                if len(refused) == len(batch):
-                    batch_failed_completely = True
-            except smtplib.SMTPRecipientsRefused as exc:
-                logger.warning(
-                    "Entire batch of %d refused; retrying individually.", len(batch)
-                )
-                batch_failed_completely = True
-            except (smtplib.SMTPException, OSError) as exc:
-                logger.warning(
-                    "Batch send error (%s); retrying %d addresses individually.",
-                    type(exc).__name__,
-                    len(batch),
-                )
-                batch_failed_completely = True
+        payload = _build_brevo_payload(
+            sender_email=cfg.sender_email,
+            sender_name=cfg.sender_name,
+            recipients_batch=batch,
+            subject=clean_subject,
+            body=clean_body,
+            pdf_b64=pdf_b64,
+            pdf_filename=pdf_path.name,
+            is_test=is_test,
+        )
+        ok, err_reason = _send_brevo_request(
+            post_fn=post_fn,
+            api_key=cfg.brevo_api_key,
+            payload=payload,
+        )
 
-            if not batch_failed_completely:
-                for addr in batch:
-                    if addr in refused:
-                        reason = str(refused[addr])
-                        recipient_results.append(
-                            {"email": addr, "status": "failed", "error_reason": reason}
-                        )
-                    else:
-                        recipient_results.append(
-                            {"email": addr, "status": "sent", "error_reason": None}
-                        )
-                completed += len(batch)
+        if ok:
+            for addr in batch:
+                recipient_results.append(
+                    {"email": addr, "status": "sent", "error_reason": None}
+                )
+            completed += len(batch)
+            if progress_callback:
+                progress_callback(completed, total)
+        elif len(batch) == 1:
+            recipient_results.append(
+                {
+                    "email": batch[0],
+                    "status": "failed",
+                    "error_reason": err_reason or "Brevo delivery failed",
+                }
+            )
+            completed += 1
+            if progress_callback:
+                progress_callback(completed, total)
+        else:
+            logger.warning(
+                "Brevo batch of %d failed (%s); retrying addresses individually.",
+                len(batch),
+                err_reason,
+            )
+            for addr in batch:
+                single_payload = _build_brevo_payload(
+                    sender_email=cfg.sender_email,
+                    sender_name=cfg.sender_name,
+                    recipients_batch=[addr],
+                    subject=clean_subject,
+                    body=clean_body,
+                    pdf_b64=pdf_b64,
+                    pdf_filename=pdf_path.name,
+                    is_test=False,
+                )
+                single_ok, single_err = _send_brevo_request(
+                    post_fn=post_fn,
+                    api_key=cfg.brevo_api_key,
+                    payload=single_payload,
+                )
+                recipient_results.append(
+                    {
+                        "email": addr,
+                        "status": "sent" if single_ok else "failed",
+                        "error_reason": None if single_ok else (single_err or "Brevo delivery failed"),
+                    }
+                )
+                completed += 1
                 if progress_callback:
                     progress_callback(completed, total)
-            else:
-                # Re-open connection if needed and retry one by one
-                for addr in batch:
-                    try:
-                        single_refused = server.send_message(
-                            msg, from_addr=cfg.gmail_address, to_addrs=[addr]
-                        ) or {}
-                        if addr in single_refused:
-                            recipient_results.append(
-                                {
-                                    "email": addr,
-                                    "status": "failed",
-                                    "error_reason": str(single_refused[addr]),
-                                }
-                            )
-                        else:
-                            recipient_results.append(
-                                {"email": addr, "status": "sent", "error_reason": None}
-                            )
-                    except smtplib.SMTPRecipientsRefused as single_exc:
-                        reason = str(single_exc.recipients.get(addr, single_exc))
-                        recipient_results.append(
-                            {"email": addr, "status": "failed", "error_reason": reason}
-                        )
-                    except (smtplib.SMTPException, OSError) as single_exc:
-                        # Attempt reconnect once on dropped connection
-                        try:
-                            try:
-                                server.quit()
-                            except Exception:
-                                pass
-                            server = connect(cfg.gmail_address, cfg.gmail_app_password)
-                            retry_refused = server.send_message(
-                                msg, from_addr=cfg.gmail_address, to_addrs=[addr]
-                            ) or {}
-                            if addr in retry_refused:
-                                recipient_results.append(
-                                    {
-                                        "email": addr,
-                                        "status": "failed",
-                                        "error_reason": str(retry_refused[addr]),
-                                    }
-                                )
-                            else:
-                                recipient_results.append(
-                                    {"email": addr, "status": "sent", "error_reason": None}
-                                )
-                        except Exception as retry_exc:
-                            recipient_results.append(
-                                {
-                                    "email": addr,
-                                    "status": "failed",
-                                    "error_reason": str(retry_exc),
-                                }
-                            )
-                    completed += 1
-                    if progress_callback:
-                        progress_callback(completed, total)
-    finally:
-        if server is not None:
-            try:
-                server.quit()
-            except Exception:
-                pass
 
     sent_count = sum(1 for r in recipient_results if r["status"] == "sent")
     failed_recipients = [

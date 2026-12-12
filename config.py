@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_SENDER_NAME = "Circular Agent"
 _EMAIL_CHECK_RE = re.compile(
     r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$"
 )
@@ -31,11 +32,17 @@ class AppConfig:
 
     gemini_api_key: str = field(repr=False)
     gemini_model: str
-    gmail_address: str
-    gmail_app_password: str = field(repr=False)
-    approval_secret: str = field(repr=False)
+    brevo_api_key: str = field(repr=False)
+    sender_email: str
+    sender_name: str = DEFAULT_SENDER_NAME
+    approval_secret: str = field(repr=False, default="")
     db_path: Path = Path("circular_agent.db")
     circulars_dir: Path = Path("circulars")
+
+    @property
+    def gmail_address(self) -> str:
+        """Backward-compatible alias for the configured sender email."""
+        return self.sender_email
 
 
 def _is_valid_sender_email(email: str) -> bool:
@@ -68,27 +75,33 @@ def load_config(
 
     gemini_model = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
 
-    gmail_address = os.getenv("GMAIL_ADDRESS", "").strip().lower()
-    if not gmail_address:
-        errors.append("GMAIL_ADDRESS is missing or empty.")
-    elif not _is_valid_sender_email(gmail_address):
-        errors.append("GMAIL_ADDRESS is not a valid email address.")
+    brevo_api_key = os.getenv("BREVO_API_KEY", "").strip()
+    if not brevo_api_key:
+        errors.append("BREVO_API_KEY is missing or empty.")
 
-    raw_app_password = os.getenv("GMAIL_APP_PASSWORD", "")
-    gmail_app_password = re.sub(r"\s+", "", raw_app_password)
-    if not gmail_app_password:
-        errors.append("GMAIL_APP_PASSWORD is missing or empty.")
-    elif len(gmail_app_password) != 16:
+    brevo_sender = os.getenv("BREVO_SENDER_EMAIL", "").strip().lower()
+    legacy_sender = os.getenv("GMAIL_ADDRESS", "").strip().lower()
+    sender_email = brevo_sender or legacy_sender
+    if not sender_email:
         errors.append(
-            "GMAIL_APP_PASSWORD must be exactly 16 characters after stripping spaces."
+            "BREVO_SENDER_EMAIL (or fallback GMAIL_ADDRESS) is missing or empty."
         )
+    elif not _is_valid_sender_email(sender_email):
+        source_name = "BREVO_SENDER_EMAIL" if brevo_sender else "GMAIL_ADDRESS"
+        errors.append(f"{source_name} is not a valid email address.")
+
+    sender_name = os.getenv("BREVO_SENDER_NAME", "").strip() or DEFAULT_SENDER_NAME
 
     approval_secret = os.getenv("APPROVAL_SECRET", "").strip()
     if not approval_secret:
         approval_secret = _PROCESS_APPROVAL_SECRET
 
-    db_path = Path(os.getenv("CIRCULAR_DB_PATH", "circular_agent.db").strip() or "circular_agent.db")
-    circulars_dir = Path(os.getenv("CIRCULAR_OUTPUT_DIR", "circulars").strip() or "circulars")
+    db_path = Path(
+        os.getenv("CIRCULAR_DB_PATH", "circular_agent.db").strip() or "circular_agent.db"
+    )
+    circulars_dir = Path(
+        os.getenv("CIRCULAR_OUTPUT_DIR", "circulars").strip() or "circulars"
+    )
 
     if errors:
         raise ConfigError("Invalid configuration:\n- " + "\n- ".join(errors))
@@ -96,14 +109,15 @@ def load_config(
     logger.info(
         "Configuration loaded (model=%s, sender=%s, db=%s)",
         gemini_model,
-        gmail_address,
+        sender_email,
         db_path,
     )
     return AppConfig(
         gemini_api_key=gemini_api_key,
         gemini_model=gemini_model,
-        gmail_address=gmail_address,
-        gmail_app_password=gmail_app_password,
+        brevo_api_key=brevo_api_key,
+        sender_email=sender_email,
+        sender_name=sender_name,
         approval_secret=approval_secret,
         db_path=db_path,
         circulars_dir=circulars_dir,

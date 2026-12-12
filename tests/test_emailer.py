@@ -9,9 +9,14 @@ from typing import Any
 import requests
 
 from config import AppConfig
-from db import get_send_history, get_send_recipients_log, init_db
+from db import (
+    get_next_ref_serial,
+    get_send_history,
+    get_send_recipients_log,
+    init_db,
+)
 from emailer import BREVO_API_URL, create_approval_token, send_circular
-from pdf import render_circular_pdf_bytes
+from circular_pdf import CircularData, render_circular_pdf_bytes
 
 
 class _FakeResponse:
@@ -254,3 +259,69 @@ def test_brevo_test_mode_sends_only_to_sender(tmp_path: Path) -> None:
     history = get_send_history(cfg.db_path, limit=5)
     assert history[0]["is_test"] is True
     assert history[0]["recipient_count"] == 1
+
+
+def test_ref_serial_increments_only_on_real_send(tmp_path: Path) -> None:
+    cfg = AppConfig(
+        gemini_api_key="dummy-key",
+        gemini_model="gemini-2.5-flash",
+        brevo_api_key="xkeysib-test-secret",
+        sender_email="sender@gmail.com",
+        sender_name="Circular Agent",
+        institution_name="ADITYA UNIVERSITY",
+        ref_prefix="AUS/Registrar/GC",
+        approval_secret="emailer-secret",
+        db_path=tmp_path / "ref_send.db",
+        circulars_dir=tmp_path / "circulars",
+    )
+    init_db(cfg.db_path)
+
+    payloads: list[dict[str, Any]] = []
+
+    def fake_post(url: str, *, headers: dict[str, str], json: dict[str, Any], timeout: int) -> _FakeResponse:
+        payloads.append(json)
+        return _FakeResponse(201, {"messageId": "<ok>"})
+
+    draft = CircularData(
+        subject="Staff Circular",
+        paragraphs=["All staff members are informed of the holiday on Monday."],
+        ref_no="AUS/Registrar/GC/2026/1",
+        issue_date="07.12.2026",
+        signatory="REGISTRAR",
+        addressee="All the Staff members",
+    )
+    recipients = ["staff1@edu.in"]
+
+    # Test send does NOT increment ref_counters
+    tok_test = create_approval_token(
+        draft.subject, "Body", recipients, True, cfg.approval_secret, draft=draft
+    )
+    send_circular(
+        draft.subject,
+        "Body",
+        recipients,
+        tok_test,
+        is_test=True,
+        draft=draft,
+        config=cfg,
+        request_fn=fake_post,
+    )
+    assert get_next_ref_serial(cfg.db_path, 2026) == 1
+
+    # Real send DOES increment ref_counters for 2026 and formats structured email text
+    tok_real = create_approval_token(
+        draft.subject, "Body", recipients, False, cfg.approval_secret, draft=draft
+    )
+    send_circular(
+        draft.subject,
+        "Body",
+        recipients,
+        tok_real,
+        is_test=False,
+        draft=draft,
+        config=cfg,
+        request_fn=fake_post,
+    )
+    assert get_next_ref_serial(cfg.db_path, 2026) == 2
+    assert "All staff members are informed of the holiday on Monday." in payloads[-1]["textContent"]
+    assert "REGISTRAR" in payloads[-1]["textContent"]

@@ -10,14 +10,25 @@ import logging
 import secrets
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 import requests
 
 from config import AppConfig, load_config
-from db import consume_token, init_db, normalize_email, record_send
-from pdf import generate_circular_pdf
+from db import (
+    consume_token,
+    increment_ref_serial,
+    init_db,
+    normalize_email,
+    record_send,
+)
+from circular_pdf import (
+    CircularData,
+    compose_circular_email_body,
+    generate_circular_pdf,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,14 +67,17 @@ def _build_hmac_payload(
     body: str,
     recipients: list[str],
     is_test: bool,
+    draft: CircularData | None = None,
 ) -> bytes:
-    payload = {
+    payload: dict[str, Any] = {
         "nonce": nonce,
         "subject": subject,
         "body": body,
         "recipients": _canonical_recipients(recipients),
         "is_test": bool(is_test),
     }
+    if draft is not None:
+        payload["draft"] = draft.to_dict()
     return json.dumps(
         payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False
     ).encode("utf-8")
@@ -75,12 +89,16 @@ def create_approval_token(
     recipients: list[str],
     is_test: bool,
     secret: str,
+    *,
+    draft: CircularData | None = None,
 ) -> str:
     """Create a single-use HMAC approval token bound to exact send parameters."""
     if not secret:
         raise ValueError("Approval secret must not be empty.")
     nonce = secrets.token_hex(16)
-    message = _build_hmac_payload(nonce, subject, body, recipients, is_test)
+    message = _build_hmac_payload(
+        nonce, subject, body, recipients, is_test, draft=draft
+    )
     sig = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
     return f"{nonce}.{sig}"
 
@@ -93,6 +111,7 @@ def verify_approval_token(
     recipients: list[str],
     is_test: bool,
     secret: str,
+    draft: CircularData | None = None,
 ) -> bool:
     """Verify HMAC signature of an approval token without consuming it."""
     if not approval or not isinstance(approval, str) or "." not in approval:
@@ -100,7 +119,9 @@ def verify_approval_token(
     nonce, _, provided_sig = approval.partition(".")
     if not nonce or not provided_sig:
         return False
-    message = _build_hmac_payload(nonce, subject, body, recipients, is_test)
+    message = _build_hmac_payload(
+        nonce, subject, body, recipients, is_test, draft=draft
+    )
     expected_sig = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
     return hmac.compare_digest(provided_sig, expected_sig)
 
@@ -155,6 +176,12 @@ def _extract_brevo_error(response: Any) -> str:
         detail = (getattr(response, "text", "") or "")[:300].strip()
 
     if detail:
+        if status_code == 401:
+            return (
+                f"Brevo API HTTP {status_code}: {detail}. "
+                "Verify BREVO_API_KEY is an active Brevo v3 API key (starts with xkeysib-, "
+                "not an xsmtpsib- SMTP key) and restart the app after updating .env."
+            )
         return f"Brevo API HTTP {status_code}: {detail}"
     return f"Brevo API HTTP {status_code}"
 
@@ -191,6 +218,15 @@ def _send_brevo_request(
     return False, _extract_brevo_error(resp)
 
 
+def _extract_issue_year(draft: CircularData | None) -> int:
+    """Extract the 4-digit year from draft.issue_date (DD.MM.YYYY), else current year."""
+    if draft and draft.issue_date:
+        parts = draft.issue_date.strip().split(".")
+        if len(parts) == 3 and parts[2].isdigit() and len(parts[2]) == 4:
+            return int(parts[2])
+    return datetime.now().year
+
+
 def send_circular(
     subject: str,
     body: str,
@@ -198,6 +234,7 @@ def send_circular(
     approval: str | None,
     *,
     is_test: bool = True,
+    draft: CircularData | None = None,
     config: AppConfig | None = None,
     request_fn: Callable[..., Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -210,8 +247,10 @@ def send_circular(
     cfg = config or load_config()
     init_db(cfg.db_path)
 
-    clean_subject = subject.strip()
-    clean_body = body.strip()
+    clean_subject = (draft.subject if draft is not None else subject).strip()
+    clean_body = (
+        compose_circular_email_body(draft) if draft is not None else body.strip()
+    )
     if not clean_subject or not clean_body:
         raise ValueError("Subject and body must be non-empty.")
 
@@ -222,6 +261,7 @@ def send_circular(
         recipients=recipients,
         is_test=is_test,
         secret=cfg.approval_secret,
+        draft=draft,
     ):
         raise ApprovalRequiredError(
             "Valid approval token is required before sending circulars."
@@ -240,9 +280,13 @@ def send_circular(
         raise ValueError("At least one valid recipient is required.")
 
     pdf_path: Path = generate_circular_pdf(
+        draft,
         subject=clean_subject,
         body=clean_body,
         output_dir=cfg.circulars_dir,
+        institution_name=cfg.institution_name,
+        assets_dir=cfg.assets_dir,
+        demo_mark=cfg.demo_mark,
     )
     pdf_b64 = base64.b64encode(pdf_path.read_bytes()).decode("ascii")
 
@@ -354,6 +398,15 @@ def send_circular(
         pdf_path=str(pdf_path),
         recipient_results=recipient_results,
     )
+    clean_prefix = (cfg.ref_prefix or "").strip().strip("/")
+    should_increment_serial = (
+        not is_test
+        and sent_count > 0
+        and bool(clean_prefix)
+        and (draft is None or draft.ref_no.strip().startswith(clean_prefix))
+    )
+    if should_increment_serial:
+        increment_ref_serial(cfg.db_path, _extract_issue_year(draft))
     logger.info(
         "Send recorded (id=%d, test=%s, total=%d, sent=%d, failed=%d)",
         send_id,

@@ -9,6 +9,7 @@ import pytest
 
 from config import AppConfig
 from db import init_db
+from circular_pdf import CircularData
 from emailer import ApprovalRequiredError, create_approval_token, send_circular
 
 
@@ -157,3 +158,52 @@ def test_send_circular_token_is_single_use(tmp_path: Path) -> None:
             config=cfg,
             request_fn=_noop_post,
         )
+
+
+def test_approval_token_invalidated_when_any_structured_field_changes(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_config(tmp_path)
+    recipients = ["staff@edu.in"]
+    base_draft = CircularData(
+        subject="Faculty Meeting",
+        paragraphs=["Meeting at 3 PM in Board Room."],
+        ref_no="AUS/Registrar/GC/2026/10",
+        issue_date="07.12.2026",
+        signatory="REGISTRAR",
+        addressee="All Staff members",
+        encl="Agenda copy.",
+        copy_to=["Dean Academics"],
+    )
+    token = create_approval_token(
+        subject=base_draft.subject,
+        body="Meeting at 3 PM in Board Room.",
+        recipients=recipients,
+        is_test=False,
+        secret=cfg.approval_secret,
+        draft=base_draft,
+    )
+
+    mutations = [
+        {"subject": "Changed Meeting"},
+        {"ref_no": "AUS/Registrar/GC/2026/99"},
+        {"issue_date": "08.12.2026"},
+        {"paragraphs": ["Meeting moved to 4 PM."]},
+        {"encl": "Updated agenda."},
+        {"addressee": "All Faculty"},
+        {"copy_to": ["Dean Academics", "Principal"]},
+        {"signatory": "PRINCIPAL"},
+    ]
+    for patch in mutations:
+        tampered = CircularData(**{**base_draft.to_dict(), **patch})
+        with pytest.raises(ApprovalRequiredError):
+            send_circular(
+                tampered.subject,
+                "Meeting at 3 PM in Board Room.",
+                recipients,
+                token,
+                is_test=False,
+                draft=tampered,
+                config=cfg,
+                request_fn=_noop_post,
+            )

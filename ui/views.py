@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -28,16 +29,24 @@ from db import (
     get_sent_count_last_24h,
     load_session_state,
     parse_recipient_file,
+    peek_default_ref_no,
     save_session_state,
 )
 from emailer import ApprovalRequiredError, SendReport, create_approval_token, send_circular
-from pdf import render_circular_pdf_bytes
+from circular_pdf import (
+    CircularData,
+    check_pdf_assets,
+    compose_circular_email_body,
+    load_circular_defaults,
+    normalize_encl,
+    render_circular_pdf_bytes,
+    render_pdf_pages_as_images,
+)
 from ui.theme import (
     inject_theme,
     render_banner,
     render_chat_message,
     render_page_header,
-    render_paper_preview,
     render_question_card,
     render_top_status_bar,
     status_chip,
@@ -73,6 +82,12 @@ def persist_current_session(db_path: Path | str) -> None:
     )
     st.session_state["_saved_test_mode"] = bool(test_mode)
 
+    draft_details = state.draft_snapshot()
+    draft_details["draft_ref_cleared"] = bool(state.draft_ref_cleared)
+    draft_details["user_edited_ref_no"] = bool(state.user_edited_ref_no)
+    draft_details["user_edited_signatory"] = bool(state.user_edited_signatory)
+    draft_details["user_edited_copy_to"] = bool(state.user_edited_copy_to)
+
     save_session_state(
         db_path,
         {
@@ -80,6 +95,7 @@ def persist_current_session(db_path: Path | str) -> None:
             "display_messages": st.session_state.get("display_messages", []),
             "draft_subject": state.draft_subject,
             "draft_body": state.draft_body,
+            "draft_details": draft_details,
             "selected_groups": [],
             "extra_recipients_text": "",
             "pending_question": state.pending_question,
@@ -98,34 +114,102 @@ def init_or_restore_session(config: AppConfig) -> None:
     saved = load_session_state(config.db_path)
     truly_restored = False
     if saved:
+        default_sig, default_copy = load_circular_defaults()
         contents = deserialize_contents(saved.get("messages", []))
         draft_subject = saved.get("draft_subject", "")
         draft_body = saved.get("draft_body", "")
+        details = saved.get("draft_details") or {}
+        structured = CircularData.from_dict(
+            details,
+            fallback_subject=draft_subject,
+            fallback_body=draft_body,
+        )
+        if not structured.issue_date:
+            structured.issue_date = datetime.now().strftime("%d.%m.%Y")
+
+        user_edited_ref = bool(details.get("user_edited_ref_no", False))
+        user_edited_sig = bool(details.get("user_edited_signatory", False))
+        user_edited_copy = bool(details.get("user_edited_copy_to", False))
+        ref_cleared = bool(details.get("draft_ref_cleared", False))
+
+        if not user_edited_sig:
+            structured.signatory = default_sig
+        if not user_edited_copy:
+            structured.copy_to = list(default_copy)
+        if not user_edited_ref and not ref_cleared:
+            structured.ref_no = (
+                peek_default_ref_no(config.db_path, config.ref_prefix)
+                if config.ref_prefix
+                else ""
+            )
+
         display_msgs = _dedupe_display_messages(saved.get("display_messages", []))
-        truly_restored = bool(display_msgs or draft_subject.strip() or draft_body.strip())
+        truly_restored = bool(
+            display_msgs
+            or structured.subject.strip()
+            or structured.paragraphs
+        )
 
         agent_state = AgentState(
             contents=contents,
-            draft_subject=draft_subject,
-            draft_body=draft_body,
-            synced_draft_subject=draft_subject,
-            synced_draft_body=draft_body,
+            draft_subject=structured.subject,
+            draft_body=structured.as_plain_body(),
+            draft_ref_no=structured.ref_no,
+            draft_issue_date=structured.issue_date,
+            draft_paragraphs=list(structured.paragraphs),
+            draft_encl=normalize_encl(structured.encl),
+            draft_addressee=structured.addressee,
+            draft_copy_to=list(structured.copy_to),
+            draft_signatory=structured.signatory,
+            draft_ref_cleared=ref_cleared,
+            user_edited_ref_no=user_edited_ref,
+            user_edited_signatory=user_edited_sig,
+            user_edited_copy_to=user_edited_copy,
+            synced_draft_subject=structured.subject,
+            synced_draft_body=structured.as_plain_body(),
             selected_groups=[],
             pending_send_ready=saved.get("pending_send_ready", False),
             pending_question=saved.get("pending_question"),
             pending_tool_state=saved.get("pending_tool_state"),
         )
+        agent_state.synced_draft_snapshot = agent_state.draft_snapshot()
         st.session_state["agent_state"] = agent_state
         st.session_state["display_messages"] = display_msgs
-        st.session_state["pending_draft_subject"] = draft_subject
-        st.session_state["pending_draft_body"] = draft_body
+        st.session_state["pending_draft_subject"] = agent_state.draft_subject
+        st.session_state["pending_draft_ref_no"] = agent_state.draft_ref_no
+        st.session_state["pending_draft_issue_date"] = agent_state.draft_issue_date
+        st.session_state["pending_draft_paragraphs"] = agent_state.draft_body
+        st.session_state["pending_draft_encl"] = agent_state.draft_encl
+        st.session_state["pending_draft_addressee"] = agent_state.draft_addressee
+        st.session_state["pending_draft_copy_to"] = "\n".join(agent_state.draft_copy_to)
+        st.session_state["pending_draft_signatory"] = agent_state.draft_signatory
         st.session_state["pending_test_mode"] = bool(saved.get("test_mode", True))
         st.session_state["_saved_test_mode"] = bool(saved.get("test_mode", True))
     else:
-        st.session_state["agent_state"] = AgentState()
+        default_sig, default_copy = load_circular_defaults()
+        today_str = datetime.now().strftime("%d.%m.%Y")
+        proposed_ref = (
+            peek_default_ref_no(config.db_path, config.ref_prefix)
+            if config.ref_prefix
+            else ""
+        )
+        fresh_state = AgentState(
+            draft_ref_no=proposed_ref,
+            draft_issue_date=today_str,
+            draft_signatory=default_sig,
+            draft_copy_to=list(default_copy),
+        )
+        fresh_state.synced_draft_snapshot = fresh_state.draft_snapshot()
+        st.session_state["agent_state"] = fresh_state
         st.session_state["display_messages"] = []
         st.session_state["pending_draft_subject"] = ""
-        st.session_state["pending_draft_body"] = ""
+        st.session_state["pending_draft_ref_no"] = proposed_ref
+        st.session_state["pending_draft_issue_date"] = today_str
+        st.session_state["pending_draft_paragraphs"] = ""
+        st.session_state["pending_draft_encl"] = ""
+        st.session_state["pending_draft_addressee"] = ""
+        st.session_state["pending_draft_copy_to"] = "\n".join(default_copy)
+        st.session_state["pending_draft_signatory"] = default_sig
         st.session_state["pending_test_mode"] = True
         st.session_state["_saved_test_mode"] = True
 
@@ -150,10 +234,30 @@ def init_or_restore_session(config: AppConfig) -> None:
 def reset_session(config: AppConfig) -> None:
     """Clear current circular session from memory and SQLite."""
     clear_session_state(config.db_path)
-    st.session_state["agent_state"] = AgentState()
+    default_sig, default_copy = load_circular_defaults()
+    today_str = datetime.now().strftime("%d.%m.%Y")
+    proposed_ref = (
+        peek_default_ref_no(config.db_path, config.ref_prefix)
+        if config.ref_prefix
+        else ""
+    )
+    fresh_state = AgentState(
+        draft_ref_no=proposed_ref,
+        draft_issue_date=today_str,
+        draft_signatory=default_sig,
+        draft_copy_to=list(default_copy),
+    )
+    fresh_state.synced_draft_snapshot = fresh_state.draft_snapshot()
+    st.session_state["agent_state"] = fresh_state
     st.session_state["display_messages"] = []
     st.session_state["pending_draft_subject"] = ""
-    st.session_state["pending_draft_body"] = ""
+    st.session_state["pending_draft_ref_no"] = proposed_ref
+    st.session_state["pending_draft_issue_date"] = today_str
+    st.session_state["pending_draft_paragraphs"] = ""
+    st.session_state["pending_draft_encl"] = ""
+    st.session_state["pending_draft_addressee"] = ""
+    st.session_state["pending_draft_copy_to"] = "\n".join(default_copy)
+    st.session_state["pending_draft_signatory"] = default_sig
     st.session_state["pending_test_mode"] = True
     st.session_state["_saved_test_mode"] = True
     st.session_state["pending_real_send_confirmed"] = False
@@ -176,7 +280,13 @@ def apply_pending_widget_state() -> None:
     state: AgentState = st.session_state["agent_state"]
     pending_map = (
         ("pending_draft_subject", "draft_subject_input"),
-        ("pending_draft_body", "draft_body_input"),
+        ("pending_draft_ref_no", "draft_ref_no_input"),
+        ("pending_draft_issue_date", "draft_issue_date_input"),
+        ("pending_draft_paragraphs", "draft_paragraphs_input"),
+        ("pending_draft_encl", "draft_encl_input"),
+        ("pending_draft_addressee", "draft_addressee_input"),
+        ("pending_draft_copy_to", "draft_copy_to_input"),
+        ("pending_draft_signatory", "draft_signatory_input"),
         ("pending_test_mode", "test_mode_checkbox"),
         ("pending_real_send_confirmed", "real_send_confirmed"),
     )
@@ -184,19 +294,33 @@ def apply_pending_widget_state() -> None:
         if pending_key in st.session_state:
             st.session_state[widget_key] = st.session_state.pop(pending_key)
 
-    if "draft_subject_input" not in st.session_state:
-        st.session_state["draft_subject_input"] = state.draft_subject
-    if "draft_body_input" not in st.session_state:
-        st.session_state["draft_body_input"] = state.draft_body
-    if "test_mode_checkbox" not in st.session_state:
-        st.session_state["test_mode_checkbox"] = st.session_state.get("_saved_test_mode", True)
+    defaults = {
+        "draft_subject_input": state.draft_subject,
+        "draft_ref_no_input": state.draft_ref_no,
+        "draft_issue_date_input": state.draft_issue_date,
+        "draft_paragraphs_input": state.draft_body,
+        "draft_encl_input": state.draft_encl,
+        "draft_addressee_input": state.draft_addressee,
+        "draft_copy_to_input": "\n".join(state.draft_copy_to),
+        "draft_signatory_input": state.draft_signatory,
+        "test_mode_checkbox": st.session_state.get("_saved_test_mode", True),
+    }
+    for widget_key, default_val in defaults.items():
+        if widget_key not in st.session_state:
+            st.session_state[widget_key] = default_val
 
 
 def _sync_widgets_from_agent_state() -> None:
     """Queue widget updates from AgentState for the next rerun."""
     state: AgentState = st.session_state["agent_state"]
     st.session_state["pending_draft_subject"] = state.draft_subject
-    st.session_state["pending_draft_body"] = state.draft_body
+    st.session_state["pending_draft_ref_no"] = state.draft_ref_no
+    st.session_state["pending_draft_issue_date"] = state.draft_issue_date
+    st.session_state["pending_draft_paragraphs"] = state.draft_body
+    st.session_state["pending_draft_encl"] = state.draft_encl
+    st.session_state["pending_draft_addressee"] = state.draft_addressee
+    st.session_state["pending_draft_copy_to"] = "\n".join(state.draft_copy_to)
+    st.session_state["pending_draft_signatory"] = state.draft_signatory
     if state.draft_subject.strip() and state.draft_body.strip():
         st.session_state["send_locked"] = False
         st.session_state["pending_real_send_confirmed"] = False
@@ -296,6 +420,14 @@ def render_dashboard_page(config: AppConfig) -> None:
             use_container_width=True,
         ):
             st.switch_page("pages/agent_page.py")
+
+    missing_assets = check_pdf_assets(config.assets_dir)
+    if missing_assets:
+        render_banner(
+            "warning",
+            "PDF Template Asset Warning",
+            "Missing required template asset(s): " + "; ".join(missing_assets),
+        )
 
     all_rows = get_send_history(config.db_path, limit=200)
     sent_rows = [
@@ -412,11 +544,27 @@ def render_dashboard_page(config: AppConfig) -> None:
 
         if st.session_state.get("dash_selected_id") == row["id"]:
             with st.container(border=True):
-                render_paper_preview(
-                    subject=row["subject"],
-                    body=row["body"],
-                    date_str=row["timestamp"][:10],
-                )
+                pdf_file = Path(row["pdf_path"])
+                preview_imgs: list[bytes] = []
+                if pdf_file.exists():
+                    try:
+                        preview_imgs = render_pdf_pages_as_images(pdf_file.read_bytes())
+                    except Exception:  # noqa: BLE001
+                        preview_imgs = []
+                if not preview_imgs:
+                    fallback_pdf = render_circular_pdf_bytes(
+                        subject=row["subject"],
+                        body=row["body"],
+                        date_str=row["timestamp"][:10],
+                        institution_name=config.institution_name,
+                        assets_dir=config.assets_dir,
+                        demo_mark=config.demo_mark,
+                    )
+                    preview_imgs = render_pdf_pages_as_images(fallback_pdf)
+                for idx, img_bytes in enumerate(preview_imgs, start=1):
+                    if len(preview_imgs) > 1:
+                        st.caption(f"Page {idx} of {len(preview_imgs)}")
+                    st.image(img_bytes, use_container_width=True)
                 logs = get_send_recipients_log(config.db_path, row["id"])
                 if logs:
                     st.dataframe(
@@ -520,6 +668,14 @@ def render_agent_page(config: AppConfig) -> None:
         "Type a request on the left to draft a circular, upload your Excel, CSV, or TXT file on the right, and click Send.",
     )
 
+    missing_assets = check_pdf_assets(config.assets_dir)
+    if missing_assets:
+        render_banner(
+            "warning",
+            "PDF Template Asset Warning",
+            "Missing required template asset(s): " + "; ".join(missing_assets),
+        )
+
     if st.session_state.get("api_error"):
         render_banner(
             "error",
@@ -617,26 +773,120 @@ def render_agent_page(config: AppConfig) -> None:
     with preview_col:
         st.markdown("### 2. Preview, Upload Recipients & Send")
 
-        with st.expander("Edit Subject & Body", expanded=False):
+        with st.expander("Edit details", expanded=False):
             edited_subject = st.text_input(
-                "Subject",
+                "Subject (Email subject line)",
                 key="draft_subject_input",
                 placeholder="Circular subject...",
             )
-            edited_body = st.text_area(
-                "Body",
-                key="draft_body_input",
-                height=220,
-                placeholder="Circular body...",
+            c_ref, c_date = st.columns(2)
+            with c_ref:
+                edited_ref_no = st.text_input(
+                    "Ref No (clear to omit)",
+                    key="draft_ref_no_input",
+                    placeholder="e.g. AUS/Registrar/GC/2026/154",
+                )
+            with c_date:
+                edited_issue_date = st.text_input(
+                    "Issue Date (DD.MM.YYYY)",
+                    key="draft_issue_date_input",
+                    placeholder="DD.MM.YYYY",
+                )
+            edited_paragraphs_text = st.text_area(
+                "Paragraphs (separate paragraphs with a blank line)",
+                key="draft_paragraphs_input",
+                height=190,
+                placeholder="Body paragraphs...",
             )
-        state.draft_subject = edited_subject
-        state.draft_body = edited_body
-        has_draft = bool(edited_subject.strip() and edited_body.strip())
+            c_to, c_sig = st.columns(2)
+            with c_to:
+                edited_addressee = st.text_input(
+                    "To (Addressee)",
+                    key="draft_addressee_input",
+                    placeholder="e.g. All the Staff members",
+                )
+            with c_sig:
+                edited_signatory = st.text_input(
+                    "Signatory",
+                    key="draft_signatory_input",
+                    placeholder="e.g. REGISTRAR",
+                )
+            edited_encl = st.text_input(
+                "Encl (optional)",
+                key="draft_encl_input",
+                placeholder="Optional enclosure description...",
+            )
+            edited_copy_to_text = st.text_area(
+                "Copy to (optional, one per line)",
+                key="draft_copy_to_input",
+                height=90,
+                placeholder="Optional copy-to recipients, one per line...",
+            )
 
-        render_paper_preview(edited_subject, edited_body)
+        default_sig, default_copy = load_circular_defaults()
+        proposed_ref = (
+            peek_default_ref_no(config.db_path, config.ref_prefix)
+            if config.ref_prefix
+            else ""
+        )
+        paragraphs_list = [
+            p.strip() for p in edited_paragraphs_text.split("\n\n") if p.strip()
+        ]
+        copy_to_list = [
+            line.strip() for line in edited_copy_to_text.splitlines() if line.strip()
+        ]
+        clean_ref = edited_ref_no.strip()
+        clean_sig = edited_signatory.strip()
+        clean_encl = normalize_encl(edited_encl)
+
+        if not clean_ref and proposed_ref:
+            state.draft_ref_cleared = True
+            state.user_edited_ref_no = False
+        elif clean_ref != proposed_ref:
+            state.user_edited_ref_no = True
+            state.draft_ref_cleared = False
+        else:
+            state.user_edited_ref_no = False
+            state.draft_ref_cleared = False
+
+        state.user_edited_signatory = bool(clean_sig and clean_sig != default_sig)
+        state.user_edited_copy_to = copy_to_list != default_copy
+
+        state.draft_subject = edited_subject
+        state.draft_body = "\n\n".join(paragraphs_list)
+        state.draft_ref_no = clean_ref
+        state.draft_issue_date = edited_issue_date.strip()
+        state.draft_paragraphs = paragraphs_list
+        state.draft_encl = clean_encl
+        state.draft_addressee = edited_addressee.strip()
+        state.draft_copy_to = copy_to_list
+        state.draft_signatory = clean_sig
+
+        current_draft = CircularData(
+            subject=edited_subject,
+            paragraphs=paragraphs_list,
+            ref_no=clean_ref,
+            issue_date=edited_issue_date,
+            signatory=clean_sig,
+            addressee=edited_addressee,
+            encl=clean_encl,
+            copy_to=copy_to_list,
+        )
+        has_draft = bool(edited_subject.strip() and paragraphs_list)
 
         if has_draft:
-            pdf_bytes = render_circular_pdf_bytes(subject=edited_subject, body=edited_body)
+            pdf_bytes = render_circular_pdf_bytes(
+                current_draft,
+                institution_name=config.institution_name,
+                assets_dir=config.assets_dir,
+                demo_mark=config.demo_mark,
+            )
+            preview_images = render_pdf_pages_as_images(pdf_bytes)
+            with st.container(border=True):
+                for idx, img_bytes in enumerate(preview_images, start=1):
+                    if len(preview_images) > 1:
+                        st.caption(f"Page {idx} of {len(preview_images)}")
+                    st.image(img_bytes, use_container_width=True)
             st.download_button(
                 "Download PDF",
                 data=pdf_bytes,
@@ -644,6 +894,11 @@ def render_agent_page(config: AppConfig) -> None:
                 mime="application/pdf",
                 use_container_width=True,
             )
+        else:
+            with st.container(border=True):
+                st.caption(
+                    "Official PDF Preview — ask Circular Agent to draft a circular to see the formatted PDF sheet here."
+                )
 
         with st.container(border=True):
             uploaded_file = st.file_uploader(
@@ -704,7 +959,8 @@ def render_agent_page(config: AppConfig) -> None:
                     f"24h total will reach {sent_24h + planned} (Brevo free tier limit is {DAILY_RECIPIENT_LIMIT} emails/day).",
                 )
 
-            current_sig = (edited_subject, edited_body, tuple(csv_recipients), test_mode)
+            draft_sig_json = json.dumps(current_draft.to_dict(), sort_keys=True)
+            current_sig = (draft_sig_json, tuple(csv_recipients), test_mode)
             if st.session_state.get("send_locked") and current_sig != st.session_state.get("_last_sent_sig"):
                 st.session_state["send_locked"] = False
 
@@ -739,12 +995,14 @@ def render_agent_page(config: AppConfig) -> None:
                 st.session_state["_last_sent_sig"] = current_sig
                 persist_current_session(config.db_path)
 
+                email_plain_body = compose_circular_email_body(current_draft)
                 approval_token = create_approval_token(
                     subject=edited_subject,
-                    body=edited_body,
+                    body=email_plain_body,
                     recipients=csv_recipients,
                     is_test=test_mode,
                     secret=config.approval_secret,
+                    draft=current_draft,
                 )
 
                 progress_bar = st.progress(0, text="Sending circular...")
@@ -756,10 +1014,11 @@ def render_agent_page(config: AppConfig) -> None:
                 try:
                     report = send_circular(
                         edited_subject,
-                        edited_body,
+                        email_plain_body,
                         csv_recipients,
                         approval_token,
                         is_test=test_mode,
+                        draft=current_draft,
                         config=config,
                         progress_callback=_on_progress,
                     )

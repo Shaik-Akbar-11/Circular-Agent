@@ -96,13 +96,20 @@ def test_ask_user_pauses_and_resumes_and_submit_draft_updates_preview(tmp_path: 
                 ("list_groups", {}, "call-1"),
                 ("ask_user", {"question": "What is the time and venue?"}, "call-2"),
             ),
-            # Step 2 (after resume): submit_draft
+            # Step 2 (after resume): submit_draft (even if model hallucinates ref_no/signatory/copy_to/None encl, code ignores them)
             _fc_response(
                 (
                     "submit_draft",
                     {
                         "subject": "Hackathon on Dec 20",
-                        "body": "Dear Students,\n\nThe hackathon is at 9 AM in Main Auditorium.",
+                        "paragraphs": [
+                            "All the 3rd year IT students are hereby informed that the Hackathon will be conducted on 20-12-2026 at 9:00 AM in the Main Auditorium."
+                        ],
+                        "addressee": "All 3rd Year IT Students",
+                        "encl": "Event Schedule",
+                        "ref_no": "FAKE/AI/REF/999",
+                        "signatory": "AI INVENTED SIGNATORY",
+                        "copy_to": ["AI Invented Copy"],
                     },
                     "call-3",
                 )
@@ -143,6 +150,16 @@ def test_ask_user_pauses_and_resumes_and_submit_draft_updates_preview(tmp_path: 
     assert res2.status == "completed"
     assert state.draft_subject == "Hackathon on Dec 20"
     assert "Main Auditorium" in state.draft_body
+    assert len(state.draft_paragraphs) == 1
+    assert state.draft_addressee == "All 3rd Year IT Students"
+    # Signatory and Copy to always come from circular_defaults.json, issue_date defaults to today
+    assert state.draft_signatory == "REGISTRAR"
+    assert len(state.draft_copy_to) == 8
+    assert "Guard File." in state.draft_copy_to
+    assert "AI Invented Copy" not in state.draft_copy_to
+    assert len(state.draft_issue_date.split(".")) == 3
+    assert state.draft_ref_no == ""
+    assert state.draft_encl == "Event Schedule"
     assert state.pending_send_ready is False
 
     # Verify both call-1 and call-2 got FunctionResponses in the resumed turn
@@ -312,3 +329,92 @@ def test_get_recipients_and_get_send_history_tools(tmp_path: Path) -> None:
     assert hit_resp["found"] is True
     assert hit_resp["emails"] == ["student@edu.in"]
     assert hist_resp["sends"][0]["subject"] == "Past Notice"
+
+
+def test_three_occasions_share_fixed_template_with_different_matter(
+    tmp_path: Path,
+) -> None:
+    import io
+    import re
+    from datetime import date
+    from pypdf import PdfReader
+    from circular_pdf import CircularData, render_circular_pdf_bytes
+
+    cfg = _make_config(tmp_path)
+    occasions = [
+        (
+            "Christmas Holiday Notice",
+            ["All the staff members and students are hereby informed that the University will remain closed on 25-12-2026 on account of Christmas."],
+            "All the Staff members and Students",
+        ),
+        (
+            "Annual IT Hackathon",
+            ["All the third year IT students are hereby informed that a Hackathon will be held on 20-12-2026 at 9:00 AM in Seminar Hall, Block A."],
+            "All the 3rd Year IT Students",
+        ),
+        (
+            "Semester Examination Fee",
+            ["All the students are hereby informed that the last date for payment of examination fee of Rs. 1,260/- is 18-12-2026."],
+            "All the Students",
+        ),
+    ]
+
+    extracted_pages: list[str] = []
+    today_dotted = date.today().strftime("%d.%m.%Y")
+
+    for subj, paras, addr in occasions:
+        client = _FakeClient(
+            [
+                _fc_response(
+                    (
+                        "submit_draft",
+                        {
+                            "subject": subj,
+                            "paragraphs": paras,
+                            "addressee": addr,
+                            "encl": "None",
+                        },
+                        "c-occ",
+                    )
+                ),
+                _FakeResponse(text="Draft ready."),
+            ]
+        )
+        state = AgentState()
+        res = run_agent_turn(f"Draft {subj}", config=cfg, state=state, client=client)
+        assert res.status == "completed"
+
+        # Paragraphs never contain date header, To, Copy to, or signatory
+        joined = "\n".join(state.draft_paragraphs)
+        assert "Date:" not in joined
+        assert "Copy to" not in joined
+        assert "REGISTRAR" not in joined
+        assert not re.search(r"(?m)^To\s*$", joined)
+
+        data = CircularData(
+            subject=state.draft_subject,
+            paragraphs=state.draft_paragraphs,
+            ref_no=state.draft_ref_no,
+            issue_date=state.draft_issue_date,
+            signatory=state.draft_signatory,
+            addressee=state.draft_addressee,
+            encl=state.draft_encl,
+            copy_to=state.draft_copy_to,
+        )
+        pdf_bytes = render_circular_pdf_bytes(data)
+        assert pdf_bytes.startswith(b"%PDF-")
+
+        page_text = PdfReader(io.BytesIO(pdf_bytes)).pages[0].extract_text()
+        assert "ADITYA UNIVERSITY" in page_text
+        assert "CIRCULAR" in page_text
+        assert "REGISTRAR" in page_text
+        assert "Copy to" in page_text
+        assert f"Date: {today_dotted}" in page_text
+        assert "No." not in page_text
+        assert addr in page_text
+        extracted_pages.append(page_text)
+
+    # Different matter across all 3 PDFs while fixed header/footer blocks match
+    assert "Christmas" in extracted_pages[0] and "Christmas" not in extracted_pages[1]
+    assert "Hackathon" in extracted_pages[1] and "Hackathon" not in extracted_pages[2]
+    assert "Rs. 1,260/-" in extracted_pages[2] and "Rs. 1,260/-" not in extracted_pages[0]

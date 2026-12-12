@@ -69,10 +69,22 @@ def test_light_and_dark_theme_css_and_icon_protection() -> None:
 
 
 def test_system_prompt_contains_real_date_and_forbids_body_date_line() -> None:
+    import inspect
+    from agent import submit_draft_tool
+
     prompt = build_system_prompt(today=date(2026, 12, 11))
     assert "December 11, 2026" in prompt
-    assert 'Do NOT write a "Date:" line' in prompt
-    assert "never invent dates" in prompt.lower()
+    assert "11.12.2026" in prompt
+    assert "Do NOT write the `CIRCULAR` title, date line, `To` block, `Copy to` list" in prompt
+    assert "Never write or invent a reference number, signatory, or Copy to list" in prompt
+    assert "a) Holiday:" in prompt
+    assert "b) Event:" in prompt
+    assert "c) Deadline:" in prompt
+    assert "Rs. 1,260/-" in prompt
+    assert "never invent" in prompt.lower()
+
+    sig_params = list(inspect.signature(submit_draft_tool).parameters.keys())
+    assert sig_params == ["subject", "paragraphs", "addressee", "encl"]
 
 
 def test_agent_prompt_shows_preview_and_csv_send_flow(
@@ -91,11 +103,10 @@ def test_agent_prompt_shows_preview_and_csv_send_flow(
     monkeypatch.setenv("STREAMLIT_BROWSER_GATHER_USAGE_STATS", "false")
 
     draft_subject = "Hackathon on Dec 20"
-    draft_body = (
-        "Dear Students,\n\n"
-        "The hackathon begins at 9:00 AM in Seminar Hall.\n\n"
-        "Regards,\nHoD IT"
-    )
+    draft_paragraphs = [
+        "All 3rd year IT students are hereby informed that the hackathon begins at 9:00 AM on 20-12-2026 in Seminar Hall."
+    ]
+    draft_body = draft_paragraphs[0]
     fake_client = _FakeClient(
         [
             _FakeResponse(
@@ -103,7 +114,12 @@ def test_agent_prompt_shows_preview_and_csv_send_flow(
                     types.FunctionCall(
                         id="call-draft",
                         name="submit_draft",
-                        args={"subject": draft_subject, "body": draft_body},
+                        args={
+                            "subject": draft_subject,
+                            "paragraphs": draft_paragraphs,
+                            "addressee": "All 3rd Year IT Students",
+                            "encl": "None",
+                        },
                     )
                 ]
             ),
@@ -131,13 +147,18 @@ def test_agent_prompt_shows_preview_and_csv_send_flow(
     at.chat_input[0].set_value(user_prompt).run()
     assert not at.exception, f"Agent turn raised exception: {at.exception}"
 
-    # Preview shows immediately alongside Chat and matches editable inputs
+    # Preview shows immediately as real PDF image alongside Chat and matches Edit details
     assert at.text_input(key="draft_subject_input").value == draft_subject
-    assert at.text_area(key="draft_body_input").value == draft_body
-    paper_md = next(m.value for m in at.markdown if '<div class="ca-paper-sheet">' in m.value)
-    assert draft_subject in paper_md
-    assert "The hackathon begins at 9:00 AM in Seminar Hall." in paper_md
-    assert "Date:" not in at.text_area(key="draft_body_input").value
+    assert at.text_area(key="draft_paragraphs_input").value == draft_body
+    assert at.text_input(key="draft_ref_no_input").value == ""
+    assert at.text_input(key="draft_encl_input").value == ""
+    assert len(at.text_input(key="draft_issue_date_input").value.split(".")) == 3
+    assert at.text_input(key="draft_addressee_input").value == "All 3rd Year IT Students"
+    assert at.text_input(key="draft_signatory_input").value == "REGISTRAR"
+    assert "Guard File." in at.text_area(key="draft_copy_to_input").value
+    assert len(at.get("image")) >= 1
+    assert not any("PDF Template Asset Warning" in m.value for m in at.markdown)
+    assert "Date:" not in at.text_area(key="draft_paragraphs_input").value
 
     # Send Circular is immediately enabled in Test mode
     assert next(b for b in at.button if b.key == "send_circular_btn").disabled is False
@@ -299,7 +320,9 @@ def test_excel_recipients_enable_send_button_and_send_to_all_emails(
 
     # Populate draft & Excel recipients, turn Test mode OFF
     at.session_state["pending_draft_subject"] = "Exam Circular"
-    at.session_state["pending_draft_body"] = "Dear Students, Exams start Monday."
+    at.session_state["pending_draft_paragraphs"] = "Dear Students, Exams start Monday."
+    at.session_state["pending_draft_addressee"] = "All Students"
+    at.session_state["pending_draft_signatory"] = "REGISTRAR"
     at.session_state["csv_recipients"] = parsed.valid
     at.checkbox(key="test_mode_checkbox").uncheck().run()
 

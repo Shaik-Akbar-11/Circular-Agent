@@ -269,6 +269,11 @@ def init_db(db_path: Path | str) -> None:
                 token_id TEXT PRIMARY KEY,
                 used_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS ref_counters (
+                year INTEGER PRIMARY KEY,
+                last_serial INTEGER NOT NULL
+            );
             """
         )
 
@@ -713,10 +718,85 @@ def consume_token(db_path: Path | str, token_id: str) -> bool:
         return cur.rowcount == 1
 
 
+def get_next_ref_serial(db_path: Path | str, year: int) -> int:
+    """Return the next 1-based reference serial for *year* without incrementing it."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT last_serial FROM ref_counters WHERE year = ?",
+            (int(year),),
+        ).fetchone()
+    if row is None:
+        return 1
+    return int(row["last_serial"]) + 1
+
+
+def increment_ref_serial(db_path: Path | str, year: int) -> int:
+    """Increment and return the persisted reference serial for *year*."""
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO ref_counters(year, last_serial)
+            VALUES (?, 1)
+            ON CONFLICT(year) DO UPDATE SET last_serial = last_serial + 1
+            """,
+            (int(year),),
+        )
+        row = conn.execute(
+            "SELECT last_serial FROM ref_counters WHERE year = ?",
+            (int(year),),
+        ).fetchone()
+    return int(row["last_serial"]) if row else 1
+
+
+def peek_default_ref_no(
+    db_path: Path | str,
+    ref_prefix: str,
+    year: int | None = None,
+) -> str:
+    """Return the proposed reference number ``<REF_PREFIX>/<year>/<next serial>``."""
+    prefix = (ref_prefix or "").strip().strip("/")
+    if not prefix:
+        return ""
+    target_year = int(year) if year is not None else datetime.now().year
+    serial = get_next_ref_serial(db_path, target_year)
+    return f"{prefix}/{target_year}/{serial}"
+
+
+def _encode_draft_body_field(state: dict[str, Any]) -> str:
+    """Serialize structured draft details when present, otherwise plain draft_body."""
+    details = state.get("draft_details")
+    if isinstance(details, dict) and details:
+        payload = {"__circular_draft_v2__": True, **details}
+        return json.dumps(payload)
+    return str(state.get("draft_body", ""))
+
+
+def _decode_draft_body_field(raw_body: str) -> tuple[str, dict[str, Any] | None]:
+    """Decode structured draft details from app_session.draft_body if present."""
+    if raw_body.startswith("{"):
+        try:
+            parsed = json.loads(raw_body)
+            if isinstance(parsed, dict) and parsed.get("__circular_draft_v2__"):
+                details = {
+                    k: v for k, v in parsed.items() if k != "__circular_draft_v2__"
+                }
+                paragraphs = details.get("paragraphs") or []
+                plain_body = (
+                    "\n\n".join(str(p) for p in paragraphs)
+                    if isinstance(paragraphs, list)
+                    else str(details.get("body", ""))
+                )
+                return plain_body, details
+        except json.JSONDecodeError:
+            pass
+    return raw_body, None
+
+
 def save_session_state(
     db_path: Path | str, state: dict[str, Any], session_key: str = "default"
 ) -> None:
     """Persist UI/agent session state to SQLite so browser refreshes restore it."""
+    encoded_draft_body = _encode_draft_body_field(state)
     with get_connection(db_path) as conn:
         conn.execute(
             """
@@ -745,7 +825,7 @@ def save_session_state(
                 json.dumps(state.get("messages", [])),
                 json.dumps(state.get("display_messages", [])),
                 str(state.get("draft_subject", "")),
-                str(state.get("draft_body", "")),
+                encoded_draft_body,
                 json.dumps(state.get("selected_groups", [])),
                 str(state.get("extra_recipients_text", "")),
                 state.get("pending_question"),
@@ -770,11 +850,13 @@ def load_session_state(
         if row is None:
             return None
         pending_tool_raw = row["pending_tool_state_json"]
+        plain_body, draft_details = _decode_draft_body_field(str(row["draft_body"]))
         return {
             "messages": json.loads(row["messages_json"]),
             "display_messages": json.loads(row["display_messages_json"]),
             "draft_subject": str(row["draft_subject"]),
-            "draft_body": str(row["draft_body"]),
+            "draft_body": plain_body,
+            "draft_details": draft_details,
             "selected_groups": json.loads(row["selected_groups_json"]),
             "extra_recipients_text": str(row["extra_recipients_text"]),
             "pending_question": row["pending_question"],

@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_SENDER_NAME = "Circular Agent"
+DEFAULT_INSTITUTION_NAME = "ADITYA UNIVERSITY"
 _EMAIL_CHECK_RE = re.compile(
     r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$"
 )
@@ -35,9 +36,13 @@ class AppConfig:
     brevo_api_key: str = field(repr=False)
     sender_email: str
     sender_name: str = DEFAULT_SENDER_NAME
+    institution_name: str = DEFAULT_INSTITUTION_NAME
+    ref_prefix: str = ""
     approval_secret: str = field(repr=False, default="")
     db_path: Path = Path("circular_agent.db")
     circulars_dir: Path = Path("circulars")
+    assets_dir: Path = Path(__file__).resolve().parent / "assets"
+    demo_mark: bool = True
 
     @property
     def gmail_address(self) -> str:
@@ -75,9 +80,14 @@ def load_config(
 
     gemini_model = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
 
-    brevo_api_key = os.getenv("BREVO_API_KEY", "").strip()
+    brevo_api_key = os.getenv("BREVO_API_KEY", "").strip().strip('"').strip("'")
     if not brevo_api_key:
         errors.append("BREVO_API_KEY is missing or empty.")
+    elif brevo_api_key.startswith("xsmtpsib-"):
+        errors.append(
+            "BREVO_API_KEY appears to be a Brevo SMTP key (xsmtpsib-...). "
+            "Use a Brevo v3 API key (xkeysib-...) from Brevo -> SMTP & API -> API Keys."
+        )
 
     brevo_sender = os.getenv("BREVO_SENDER_EMAIL", "").strip().lower()
     legacy_sender = os.getenv("GMAIL_ADDRESS", "").strip().lower()
@@ -91,6 +101,8 @@ def load_config(
         errors.append(f"{source_name} is not a valid email address.")
 
     sender_name = os.getenv("BREVO_SENDER_NAME", "").strip() or DEFAULT_SENDER_NAME
+    institution_name = os.getenv("INSTITUTION_NAME", "").strip() or DEFAULT_INSTITUTION_NAME
+    ref_prefix = os.getenv("REF_PREFIX", "").strip().rstrip("/")
 
     approval_secret = os.getenv("APPROVAL_SECRET", "").strip()
     if not approval_secret:
@@ -102,14 +114,28 @@ def load_config(
     circulars_dir = Path(
         os.getenv("CIRCULAR_OUTPUT_DIR", "circulars").strip() or "circulars"
     )
+    assets_dir = Path(
+        os.getenv("CIRCULAR_ASSETS_DIR", "").strip()
+        or str(Path(__file__).resolve().parent / "assets")
+    )
+    has_signing_assets = (
+        (assets_dir / "signature.png").is_file()
+        or (assets_dir / "stamp.png").is_file()
+    )
+    demo_mark_raw = os.getenv("DEMO_MARK", "").strip().lower()
+    if demo_mark_raw:
+        demo_mark = demo_mark_raw in {"1", "true", "yes", "on"}
+    else:
+        demo_mark = not has_signing_assets
 
     if errors:
         raise ConfigError("Invalid configuration:\n- " + "\n- ".join(errors))
 
     logger.info(
-        "Configuration loaded (model=%s, sender=%s, db=%s)",
+        "Configuration loaded (model=%s, sender=%s, institution=%s, db=%s)",
         gemini_model,
         sender_email,
+        institution_name,
         db_path,
     )
     return AppConfig(
@@ -118,7 +144,11 @@ def load_config(
         brevo_api_key=brevo_api_key,
         sender_email=sender_email,
         sender_name=sender_name,
+        institution_name=institution_name,
+        ref_prefix=ref_prefix,
         approval_secret=approval_secret,
         db_path=db_path,
         circulars_dir=circulars_dir,
+        assets_dir=assets_dir,
+        demo_mark=demo_mark,
     )

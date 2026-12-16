@@ -109,6 +109,29 @@ def test_system_prompt_draft_first_and_missing_details_rules() -> None:
     assert sig_params == ["subject", "paragraphs", "addressee", "encl", "missing_details"]
 
 
+def _flatten_widget_order(root: Any) -> list[str]:
+    """Return rendered widget keys/markers in exact top-to-bottom order inside a container."""
+    order: list[str] = []
+
+    def _walk(node: Any) -> None:
+        key = getattr(node, "key", None)
+        if key:
+            order.append(str(key))
+        node_type = getattr(node, "type", "")
+        if node_type == "imgs" or type(node).__name__.lower() == "image":
+            order.append("__image__")
+        children = getattr(node, "children", None)
+        if isinstance(children, dict):
+            for child in children.values():
+                _walk(child)
+        elif isinstance(children, (list, tuple)):
+            for child in children:
+                _walk(child)
+
+    _walk(root)
+    return order
+
+
 def test_agent_direct_send_and_no_cross_page_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -174,14 +197,21 @@ def test_agent_direct_send_and_no_cross_page_selection(
     assert any("Send another PDF" in m.value for m in at.markdown)
     assert "10 MB per file" in "\n".join(c.value for c in at.caption)
     assert not any(sb.key == "dash_email_col_select" for sb in at.selectbox)
+    # Dashboard "Send another PDF" order: PDF -> 3-col mails row (Upload | Depts | Years) -> controls
     assert any(
-        any(u.key == "dash_pdf_uploader" for u in c0.get("file_uploader"))
-        and any(u.key == "dash_mails_uploader" for u in c1.get("file_uploader"))
-        and any("Departments" in m.value for m in c2.markdown)
-        and any("Years" in m.value for m in c3.markdown)
-        for c0, c1, c2, c3 in zip(
-            at.columns, at.columns[1:], at.columns[2:], at.columns[3:]
-        )
+        any(u.key == "dash_mails_uploader" for u in c0.get("file_uploader"))
+        and any("Upload a mails file to see departments" in c.value for c in c1.caption)
+        and any("Upload a mails file to see years" in c.value for c in c2.caption)
+        for c0, c1, c2 in zip(at.columns, at.columns[1:], at.columns[2:])
+    )
+    dash_main_order = _flatten_widget_order(at.main)
+    assert (
+        dash_main_order.index("dash_pdf_uploader")
+        < dash_main_order.index("dash_mails_uploader")
+        < dash_main_order.index("dash_pdf_subject_input")
+        < dash_main_order.index("dash_pdf_message_input")
+        < dash_main_order.index("dash_test_mode_checkbox")
+        < dash_main_order.index("dash_send_pdf_btn")
     )
 
     # Switch to Agent page
@@ -189,9 +219,16 @@ def test_agent_direct_send_and_no_cross_page_selection(
     assert not at.exception
     assert any("Hello! I'm your Circular Agent." in html.unescape(m.value) for m in at.markdown)
     assert len(at.selectbox) == 0
-    # Agent page has "Approve and send" and NO "Go to Dashboard to send"
+    # Agent has "Approve and send" and NO "Go to Dashboard to send"
     assert not any(b.key == "go_to_dashboard_send_btn" for b in at.button)
     assert all("Go to Dashboard to send" not in b.label for b in at.button)
+    # Before upload: Departments & Years blocks show short hints in sibling columns of the mails row
+    assert any(
+        any(u.key == "agent_mails_uploader" for u in c0.get("file_uploader"))
+        and any("Upload a mails file to see departments" in c.value for c in c1.caption)
+        and any("Upload a mails file to see years" in c.value for c in c2.caption)
+        for c0, c1, c2 in zip(at.columns, at.columns[1:], at.columns[2:])
+    )
     approve_btn = next(b for b in at.button if b.key == "agent_approve_send_btn")
     assert approve_btn.label == "Approve and send"
     assert approve_btn.disabled is True
@@ -205,7 +242,7 @@ def test_agent_direct_send_and_no_cross_page_selection(
     assert any("Not included yet: venue, time." in c.value for c in at.caption)
     assert next(b for b in at.button if b.key == "agent_approve_send_btn").disabled is True
 
-    # Load a multi-dept Excel file -> auto-detected, NO Email column picker, sibling columns for Depts & Years
+    # Load a multi-dept Excel file -> auto-detected, NO Email column picker
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.append(["Contact", "Dept", "Year"])  # Auto-detected by @ content even with "Contact" header!
@@ -222,19 +259,26 @@ def test_agent_direct_send_and_no_cross_page_selection(
     at.run()
     assert not at.exception
     assert len(at.selectbox) == 0
-    # Still disabled until a department or year is selected
     assert next(b for b in at.button if b.key == "agent_approve_send_btn").disabled is True
 
-    # Approve/send + Test mode sit in the preview column; uploader + side-by-side Dept/Year sit in mails column
-    assert any(
-        any(b.key == "agent_approve_send_btn" for b in col.button)
-        and any(t.key == "agent_test_mode_checkbox" for t in col.toggle)
-        for col in at.columns
+    # Verify 2-column top layout (no mails column beside preview) & exact vertical order inside right column:
+    # Preview -> Mails row (Upload | Depts | Years in 3 sibling columns) -> Test mode + Approve & send
+    right_col = next(col for col in at.columns if any(t.key == "draft_subject_input" for t in col.text_input))
+    right_order = _flatten_widget_order(right_col)
+    assert (
+        right_order.index("draft_subject_input")
+        < right_order.index("__image__")
+        < right_order.index("agent_mails_uploader")
+        < right_order.index("agent_selected_depts")
+        < right_order.index("agent_selected_years")
+        < right_order.index("agent_test_mode_checkbox")
+        < right_order.index("agent_approve_send_btn")
     )
     assert any(
-        any(w.key == "agent_selected_depts" for w in left.multiselect)
-        and any(w.key == "agent_selected_years" for w in right.multiselect)
-        for left, right in zip(at.columns, at.columns[1:])
+        any(u.key == "agent_mails_uploader" for u in c0.get("file_uploader"))
+        and any(w.key == "agent_selected_depts" for w in c1.multiselect)
+        and any(w.key == "agent_selected_years" for w in c2.multiselect)
+        for c0, c1, c2 in zip(at.columns, at.columns[1:], at.columns[2:])
     )
 
     dept_ms = at.multiselect(key="agent_selected_depts")

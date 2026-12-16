@@ -689,52 +689,51 @@ def _render_missing_asset_warning(config: AppConfig) -> None:
 
 
 def _render_dashboard_send_pdf_section(config: AppConfig) -> None:
-    """Render Dashboard 'Send another PDF': 4 side-by-side blocks + full-width controls below."""
+    """Render Dashboard 'Send another PDF': 1. PDF, 2. Mails row (Upload|Depts|Years), 3. Controls & Send."""
     st.markdown("### Send another PDF")
     with st.container(border=True):
-        # One horizontal row of four blocks side by side:
-        # (1) PDF, (2) Upload mails, (3) Departments, (4) Years
-        col_pdf, col_mails, col_depts, col_years = st.columns(
-            [1.15, 1.15, 0.9, 0.9], gap="medium"
+        # 1. PDF (upload plus page 1 preview)
+        uploaded_pdf = st.file_uploader(
+            "Upload PDF",
+            type=["pdf"],
+            key="dash_pdf_uploader",
         )
-
-        with col_pdf:
-            uploaded_pdf = st.file_uploader(
-                "Upload PDF",
-                type=["pdf"],
-                key="dash_pdf_uploader",
-            )
-            st.caption("10 MB per file • Max 10 pages")
-            if uploaded_pdf is not None:
-                pdf_raw = uploaded_pdf.getvalue()
-                pdf_sig = (uploaded_pdf.name, len(pdf_raw))
-                if pdf_sig != st.session_state.get("dash_pdf_last_sig"):
-                    try:
-                        info = validate_uploaded_pdf(pdf_raw, uploaded_pdf.name)
-                        st.session_state["dash_pdf_info"] = info
-                        st.session_state["dash_pdf_last_sig"] = pdf_sig
-                        st.session_state["pending_dash_pdf_subject"] = info.default_subject
-                        st.session_state["pending_dash_pdf_message"] = DEFAULT_PDF_MESSAGE
-                        st.session_state["dash_send_locked"] = False
-                        st.session_state["pending_dash_real_send_confirmed"] = False
-                        st.rerun()
-                    except ValueError as exc:
-                        st.session_state["dash_pdf_info"] = None
-                        st.session_state["dash_pdf_last_sig"] = pdf_sig
-                        render_banner("error", "Invalid PDF", str(exc))
-
-            pdf_info: UploadedPdfInfo | None = st.session_state.get("dash_pdf_info")
-            if pdf_info is not None:
-                st.image(pdf_info.page1_preview_png, width=210)
-                st.caption(
-                    f"{html.escape(pdf_info.filename, quote=True)} ({pdf_info.page_count}p)"
-                )
-                if st.button("Clear PDF", key="dash_clear_pdf_btn"):
-                    st.session_state["dash_pdf_info"] = None
-                    st.session_state["dash_pdf_last_sig"] = None
-                    st.session_state["pending_dash_pdf_subject"] = ""
+        st.caption("10 MB per file • Max 10 pages")
+        if uploaded_pdf is not None:
+            pdf_raw = uploaded_pdf.getvalue()
+            pdf_sig = (uploaded_pdf.name, len(pdf_raw))
+            if pdf_sig != st.session_state.get("dash_pdf_last_sig"):
+                try:
+                    info = validate_uploaded_pdf(pdf_raw, uploaded_pdf.name)
+                    st.session_state["dash_pdf_info"] = info
+                    st.session_state["dash_pdf_last_sig"] = pdf_sig
+                    st.session_state["pending_dash_pdf_subject"] = info.default_subject
                     st.session_state["pending_dash_pdf_message"] = DEFAULT_PDF_MESSAGE
+                    st.session_state["dash_send_locked"] = False
+                    st.session_state["pending_dash_real_send_confirmed"] = False
                     st.rerun()
+                except ValueError as exc:
+                    st.session_state["dash_pdf_info"] = None
+                    st.session_state["dash_pdf_last_sig"] = pdf_sig
+                    render_banner("error", "Invalid PDF", str(exc))
+
+        pdf_info: UploadedPdfInfo | None = st.session_state.get("dash_pdf_info")
+        if pdf_info is not None:
+            st.image(pdf_info.page1_preview_png, width=210)
+            st.caption(
+                f"{html.escape(pdf_info.filename, quote=True)} ({pdf_info.page_count}p)"
+            )
+            if st.button("Clear PDF", key="dash_clear_pdf_btn"):
+                st.session_state["dash_pdf_info"] = None
+                st.session_state["dash_pdf_last_sig"] = None
+                st.session_state["pending_dash_pdf_subject"] = ""
+                st.session_state["pending_dash_pdf_message"] = DEFAULT_PDF_MESSAGE
+                st.rerun()
+
+        # 2. Mails row: Upload mails | Departments | Years side by side
+        col_mails, col_depts, col_years = st.columns(
+            [1.15, 0.9, 0.9], gap="small"
+        )
 
         with col_mails:
             _render_mails_uploader_control("dash")
@@ -745,13 +744,13 @@ def _render_dashboard_send_pdf_section(config: AppConfig) -> None:
             sel_depts = _render_dept_checklist_in_col("dash", parsed)
             if parsed is None:
                 st.markdown("**Departments**")
-                st.caption("Upload mails first.")
+                st.caption("Upload a mails file to see departments")
 
         with col_years:
             sel_years = _render_year_checklist_in_col("dash", parsed)
             if parsed is None:
                 st.markdown("**Years**")
-                st.caption("Upload mails first.")
+                st.caption("Upload a mails file to see years")
 
         st.session_state["_saved_dash_depts"] = list(sel_depts)
         st.session_state["_saved_dash_years"] = list(sel_years)
@@ -1163,7 +1162,7 @@ def _on_answer_submit() -> None:
 
 
 def render_agent_page(config: AppConfig) -> None:
-    """Render 3-column Agent: Chat left, PDF Preview + direct Send middle, Mails column right."""
+    """Render 2-column Agent: Chat left; Preview -> Mails row (Upload|Depts|Years) -> Send right."""
     state: AgentState = st.session_state["agent_state"]
 
     _render_top_bar(config, apply_pending=True, page_key="agent")
@@ -1172,7 +1171,7 @@ def render_agent_page(config: AppConfig) -> None:
 
     render_page_header(
         "Circular Agent",
-        "Draft your circular on the left, review and send it in the middle, and upload/select recipients on the right.",
+        "Draft your circular on the left, then review the preview, select recipients, and send on the right.",
     )
     _render_missing_asset_warning(config)
 
@@ -1183,67 +1182,8 @@ def render_agent_page(config: AppConfig) -> None:
             f"{st.session_state['api_error']} Please try again.",
         )
 
-    chat_col, preview_col, side_col = st.columns([1.05, 1.35, 0.95], gap="medium")
-
-    # ---------------- RIGHT MAILS COLUMN: UPLOAD ON TOP + DEPTS & YEARS SIDE BY SIDE ----------------
-    with side_col:
-        _render_mails_uploader_control("agent", state=state)
-        parsed_mails: ParsedMailsFile | None = st.session_state.get("uploaded_mails_parsed")
-        d_col, y_col = st.columns(2, gap="small")
-        with d_col:
-            sel_depts = _render_dept_checklist_in_col("agent", parsed_mails)
-            if parsed_mails is None:
-                st.markdown("**Departments**")
-                st.caption("Upload mails first.")
-        with y_col:
-            sel_years = _render_year_checklist_in_col("agent", parsed_mails)
-            if parsed_mails is None:
-                st.markdown("**Years**")
-                st.caption("Upload mails first.")
-
-    resolved_depts = (
-        resolve_checklist_selection(sel_depts, parsed_mails.departments)
-        if parsed_mails is not None and parsed_mails.has_department
-        else []
-    )
-    resolved_years = (
-        resolve_checklist_selection(sel_years, parsed_mails.years)
-        if parsed_mails is not None and parsed_mails.has_year
-        else []
-    )
-
-    # Sync addressee dynamically when user changes Dept/Year selection (if not custom edited)
-    current_filter_sig = (
-        parsed_mails.filename if parsed_mails else None,
-        tuple(resolved_depts),
-        tuple(resolved_years),
-    )
-    prev_filter_sig = st.session_state.get("_last_agent_filter_sig")
-    if (
-        parsed_mails is not None
-        and (resolved_depts or resolved_years)
-        and current_filter_sig != prev_filter_sig
-    ):
-        st.session_state["_last_agent_filter_sig"] = current_filter_sig
-        state.selected_departments = list(resolved_depts)
-        state.selected_years = list(resolved_years)
-        if not state.user_edited_addressee:
-            computed_addr = format_addressee_from_selection(
-                resolved_depts,
-                resolved_years,
-                parsed_mails.departments,
-                parsed_mails.years,
-            )
-            if computed_addr != st.session_state.get("draft_addressee_input", ""):
-                state.draft_addressee = computed_addr
-                st.session_state["draft_addressee_input"] = computed_addr
-                persist_current_session(config.db_path)
-    elif prev_filter_sig is None:
-        st.session_state["_last_agent_filter_sig"] = current_filter_sig
-
-    filtered_recipients = filter_recipients(parsed_mails, sel_depts, sel_years)
-    st.session_state["_saved_agent_depts"] = list(sel_depts)
-    st.session_state["_saved_agent_years"] = list(sel_years)
+    parsed_mails: ParsedMailsFile | None = st.session_state.get("uploaded_mails_parsed")
+    chat_col, preview_col = st.columns([1.0, 1.35], gap="medium")
 
     # ---------------- LEFT: CHAT ----------------
     with chat_col:
@@ -1481,26 +1421,100 @@ def render_agent_page(config: AppConfig) -> None:
                     "Official PDF Preview — ask Circular Agent to draft a circular to see the formatted PDF sheet here."
                 )
 
-        # Directly under the circular preview (full width of preview column),
-        # with the Test mode switch next to it.
+        # 2. Directly below preview: one row of three blocks (Upload mails | Departments | Years)
+        m_upload_col, m_dept_col, m_year_col = st.columns([1.15, 0.9, 0.9], gap="small")
+        with m_upload_col:
+            _render_mails_uploader_control("agent", state=state)
+        parsed_mails = st.session_state.get("uploaded_mails_parsed")
+        with m_dept_col:
+            sel_depts = _render_dept_checklist_in_col("agent", parsed_mails)
+            if parsed_mails is None:
+                st.markdown("**Departments**")
+                st.caption("Upload a mails file to see departments")
+        with m_year_col:
+            sel_years = _render_year_checklist_in_col("agent", parsed_mails)
+            if parsed_mails is None:
+                st.markdown("**Years**")
+                st.caption("Upload a mails file to see years")
+
+        resolved_depts = (
+            resolve_checklist_selection(sel_depts, parsed_mails.departments)
+            if parsed_mails is not None and parsed_mails.has_department
+            else []
+        )
+        resolved_years = (
+            resolve_checklist_selection(sel_years, parsed_mails.years)
+            if parsed_mails is not None and parsed_mails.has_year
+            else []
+        )
+
+        # Sync addressee dynamically when user changes Dept/Year selection (if not custom edited)
+        needs_addressee_rerun = False
+        current_filter_sig = (
+            parsed_mails.filename if parsed_mails else None,
+            tuple(resolved_depts),
+            tuple(resolved_years),
+        )
+        prev_filter_sig = st.session_state.get("_last_agent_filter_sig")
+        if (
+            parsed_mails is not None
+            and (resolved_depts or resolved_years)
+            and current_filter_sig != prev_filter_sig
+        ):
+            st.session_state["_last_agent_filter_sig"] = current_filter_sig
+            state.selected_departments = list(resolved_depts)
+            state.selected_years = list(resolved_years)
+            if not state.user_edited_addressee:
+                computed_addr = format_addressee_from_selection(
+                    resolved_depts,
+                    resolved_years,
+                    parsed_mails.departments,
+                    parsed_mails.years,
+                )
+                if computed_addr != edited_addressee.strip():
+                    state.draft_addressee = computed_addr
+                    st.session_state["pending_draft_addressee"] = computed_addr
+                    persist_current_session(config.db_path)
+                    needs_addressee_rerun = True
+        elif prev_filter_sig is None:
+            st.session_state["_last_agent_filter_sig"] = current_filter_sig
+
+        filtered_recipients = filter_recipients(parsed_mails, sel_depts, sel_years)
+        st.session_state["_saved_agent_depts"] = list(sel_depts)
+        st.session_state["_saved_agent_years"] = list(sel_years)
+
+        # 3. Directly below mails block: Test mode switch and full-width "Approve and send to N recipients" button
         agent_pdf_sha = hashlib.sha256(pdf_bytes).hexdigest() if pdf_bytes is not None else ""
         agent_email_body = compose_circular_email_body(current_draft) if has_draft else ""
 
-        send_col, mode_col = st.columns([2.2, 1.15], gap="small", vertical_alignment="center")
-        with mode_col:
-            agent_test_mode = st.toggle(
-                "Test mode",
-                key="agent_test_mode_checkbox",
-                help=f"When ON, sends only to {config.sender_email}",
-            )
-            st.session_state["_saved_agent_test_mode"] = bool(agent_test_mode)
-            st.session_state["_last_active_test_mode"] = bool(agent_test_mode)
-
-        real_confirmed_val = (
-            True
-            if agent_test_mode
-            else bool(st.session_state.get("agent_real_send_confirmed", False))
+        agent_test_mode = st.toggle(
+            f"Test mode (send only to {config.sender_email})",
+            key="agent_test_mode_checkbox",
         )
+        st.session_state["_saved_agent_test_mode"] = bool(agent_test_mode)
+        st.session_state["_last_active_test_mode"] = bool(agent_test_mode)
+
+        real_confirmed_val = True
+        if not agent_test_mode:
+            render_banner(
+                "warning",
+                f"LIVE SEND to {len(filtered_recipients)} recipient(s)",
+                f"Test mode is OFF. Approving will email {len(filtered_recipients)} real address(es) via Brevo.",
+            )
+            real_confirmed_val = st.checkbox(
+                f"I confirm LIVE SEND to {len(filtered_recipients)} recipient(s)",
+                key="agent_real_send_confirmed",
+            )
+
+        sent_24h_agent = get_sent_count_last_24h(config.db_path)
+        planned_agent = 1 if agent_test_mode else len(filtered_recipients)
+        if sent_24h_agent + planned_agent >= DAILY_WARNING_THRESHOLD:
+            render_banner(
+                "warning",
+                "Daily Limit Warning",
+                f"24h total will reach {sent_24h_agent + planned_agent} (Brevo free plan limit: {DAILY_RECIPIENT_LIMIT}/day).",
+            )
+
         current_agent_sig = (
             agent_pdf_sha,
             edited_subject.strip(),
@@ -1528,7 +1542,7 @@ def render_agent_page(config: AppConfig) -> None:
         elif len(filtered_recipients) == 0:
             agent_disable_reason = "No valid recipients match the current selection."
         elif not agent_test_mode and not real_confirmed_val:
-            agent_disable_reason = "Confirm the LIVE SEND checkbox below."
+            agent_disable_reason = "Confirm the LIVE SEND checkbox above."
         elif st.session_state.get("agent_send_locked", False):
             agent_disable_reason = "Already sent — edit the circular or selection to send again."
 
@@ -1539,39 +1553,19 @@ def render_agent_page(config: AppConfig) -> None:
         else:
             approve_label = "Approve and send"
 
-        with send_col:
-            approve_clicked = st.button(
-                approve_label,
-                type="primary",
-                disabled=not can_send_agent,
-                use_container_width=True,
-                key="agent_approve_send_btn",
-            )
-
-        if not agent_test_mode:
-            render_banner(
-                "warning",
-                f"LIVE SEND to {len(filtered_recipients)} recipient(s)",
-                f"Test mode is OFF. Approving will email {len(filtered_recipients)} real address(es) via Brevo.",
-            )
-            confirmed_now = st.checkbox(
-                f"I confirm LIVE SEND to {len(filtered_recipients)} recipient(s)",
-                key="agent_real_send_confirmed",
-            )
-            if confirmed_now != real_confirmed_val:
-                st.rerun()
-
-        sent_24h_agent = get_sent_count_last_24h(config.db_path)
-        planned_agent = 1 if agent_test_mode else len(filtered_recipients)
-        if sent_24h_agent + planned_agent >= DAILY_WARNING_THRESHOLD:
-            render_banner(
-                "warning",
-                "Daily Limit Warning",
-                f"24h total will reach {sent_24h_agent + planned_agent} (Brevo free plan limit: {DAILY_RECIPIENT_LIMIT}/day).",
-            )
-
         if agent_disable_reason:
             st.caption(agent_disable_reason)
+
+        approve_clicked = st.button(
+            approve_label,
+            type="primary",
+            disabled=not can_send_agent,
+            use_container_width=True,
+            key="agent_approve_send_btn",
+        )
+
+        if needs_addressee_rerun and not approve_clicked:
+            st.rerun()
 
         if approve_clicked and can_send_agent:
             assert pdf_bytes is not None
@@ -1631,6 +1625,7 @@ def render_agent_page(config: AppConfig) -> None:
                 logger.exception("Unexpected error sending circular from Agent")
                 render_banner("error", "Email Delivery Error", str(exc))
 
+        # Nothing comes after the send button except the delivery report
         if st.session_state.get("agent_last_send_report") is not None:
             _render_delivery_report(st.session_state["agent_last_send_report"])
 

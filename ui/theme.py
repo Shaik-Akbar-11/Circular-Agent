@@ -562,9 +562,9 @@ def render_top_status_bar(*, test_mode: bool, sender_address: str, dark_mode: bo
         (new_dark_mode, new_circular_clicked)
     """
     mode_chip = (
-        status_chip("Test Mode (Sender Only)")
+        status_chip("Test mode")
         if test_mode
-        else status_chip("Live Send Mode", accent=True)
+        else status_chip("LIVE SEND", accent=True)
     )
     sender_chip = status_chip(sender_address)
 

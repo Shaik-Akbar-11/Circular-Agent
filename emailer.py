@@ -28,6 +28,7 @@ from circular_pdf import (
     CircularData,
     compose_circular_email_body,
     generate_circular_pdf,
+    sanitize_filename,
 )
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,9 @@ def _build_hmac_payload(
     recipients: list[str],
     is_test: bool,
     draft: CircularData | None = None,
+    pdf_sha256: str | None = None,
+    selected_departments: list[str] | None = None,
+    selected_years: list[str] | None = None,
 ) -> bytes:
     payload: dict[str, Any] = {
         "nonce": nonce,
@@ -78,6 +82,16 @@ def _build_hmac_payload(
     }
     if draft is not None:
         payload["draft"] = draft.to_dict()
+    if pdf_sha256 is not None:
+        payload["pdf_sha256"] = str(pdf_sha256)
+    if selected_departments is not None:
+        payload["selected_departments"] = sorted(
+            {str(d).strip() for d in selected_departments if str(d).strip()}
+        )
+    if selected_years is not None:
+        payload["selected_years"] = sorted(
+            {str(y).strip() for y in selected_years if str(y).strip()}
+        )
     return json.dumps(
         payload, separators=(",", ":"), sort_keys=True, ensure_ascii=False
     ).encode("utf-8")
@@ -91,13 +105,24 @@ def create_approval_token(
     secret: str,
     *,
     draft: CircularData | None = None,
+    pdf_sha256: str | None = None,
+    selected_departments: list[str] | None = None,
+    selected_years: list[str] | None = None,
 ) -> str:
     """Create a single-use HMAC approval token bound to exact send parameters."""
     if not secret:
         raise ValueError("Approval secret must not be empty.")
     nonce = secrets.token_hex(16)
     message = _build_hmac_payload(
-        nonce, subject, body, recipients, is_test, draft=draft
+        nonce,
+        subject,
+        body,
+        recipients,
+        is_test,
+        draft=draft,
+        pdf_sha256=pdf_sha256,
+        selected_departments=selected_departments,
+        selected_years=selected_years,
     )
     sig = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
     return f"{nonce}.{sig}"
@@ -112,6 +137,9 @@ def verify_approval_token(
     is_test: bool,
     secret: str,
     draft: CircularData | None = None,
+    pdf_sha256: str | None = None,
+    selected_departments: list[str] | None = None,
+    selected_years: list[str] | None = None,
 ) -> bool:
     """Verify HMAC signature of an approval token without consuming it."""
     if not approval or not isinstance(approval, str) or "." not in approval:
@@ -120,7 +148,15 @@ def verify_approval_token(
     if not nonce or not provided_sig:
         return False
     message = _build_hmac_payload(
-        nonce, subject, body, recipients, is_test, draft=draft
+        nonce,
+        subject,
+        body,
+        recipients,
+        is_test,
+        draft=draft,
+        pdf_sha256=pdf_sha256,
+        selected_departments=selected_departments,
+        selected_years=selected_years,
     )
     expected_sig = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
     return hmac.compare_digest(provided_sig, expected_sig)
@@ -227,6 +263,25 @@ def _extract_issue_year(draft: CircularData | None) -> int:
     return datetime.now().year
 
 
+def _save_raw_uploaded_pdf(
+    raw_pdf_bytes: bytes,
+    output_dir: Path | str,
+    original_filename: str | None,
+) -> Path:
+    """Save uploaded PDF bytes verbatim under output_dir with a safe timestamped filename."""
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = sanitize_filename(Path(original_filename or "uploaded_circular").stem)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    candidate = out_dir / f"{timestamp}_{stem}.pdf"
+    counter = 1
+    while candidate.exists():
+        candidate = out_dir / f"{timestamp}_{stem}_{counter}.pdf"
+        counter += 1
+    candidate.write_bytes(raw_pdf_bytes)
+    return candidate
+
+
 def send_circular(
     subject: str,
     body: str,
@@ -235,6 +290,13 @@ def send_circular(
     *,
     is_test: bool = True,
     draft: CircularData | None = None,
+    pdf_sha256: str | None = None,
+    selected_departments: list[str] | None = None,
+    selected_years: list[str] | None = None,
+    raw_pdf_bytes: bytes | None = None,
+    uploaded_pdf_name: str | None = None,
+    is_uploaded: bool | None = None,
+    source_page: str = "",
     config: AppConfig | None = None,
     request_fn: Callable[..., Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
@@ -247,12 +309,22 @@ def send_circular(
     cfg = config or load_config()
     init_db(cfg.db_path)
 
-    clean_subject = (draft.subject if draft is not None else subject).strip()
-    clean_body = (
-        compose_circular_email_body(draft) if draft is not None else body.strip()
-    )
+    if raw_pdf_bytes is not None:
+        clean_subject = subject.strip()
+        clean_body = body.strip()
+    else:
+        clean_subject = (draft.subject if draft is not None else subject).strip()
+        clean_body = (
+            compose_circular_email_body(draft) if draft is not None else body.strip()
+        )
     if not clean_subject or not clean_body:
         raise ValueError("Subject and body must be non-empty.")
+
+    effective_pdf_sha256 = (
+        hashlib.sha256(raw_pdf_bytes).hexdigest()
+        if raw_pdf_bytes is not None
+        else pdf_sha256
+    )
 
     if not verify_approval_token(
         approval,
@@ -262,6 +334,9 @@ def send_circular(
         is_test=is_test,
         secret=cfg.approval_secret,
         draft=draft,
+        pdf_sha256=effective_pdf_sha256,
+        selected_departments=selected_departments,
+        selected_years=selected_years,
     ):
         raise ApprovalRequiredError(
             "Valid approval token is required before sending circulars."
@@ -279,16 +354,33 @@ def send_circular(
     if not effective_recipients:
         raise ValueError("At least one valid recipient is required.")
 
-    pdf_path: Path = generate_circular_pdf(
-        draft,
-        subject=clean_subject,
-        body=clean_body,
-        output_dir=cfg.circulars_dir,
-        institution_name=cfg.institution_name,
-        assets_dir=cfg.assets_dir,
-        demo_mark=cfg.demo_mark,
+    effective_is_uploaded = (
+        is_uploaded if is_uploaded is not None else (raw_pdf_bytes is not None)
     )
-    pdf_b64 = base64.b64encode(pdf_path.read_bytes()).decode("ascii")
+    if raw_pdf_bytes is not None:
+        pdf_path = _save_raw_uploaded_pdf(
+            raw_pdf_bytes,
+            cfg.circulars_dir,
+            uploaded_pdf_name,
+        )
+        pdf_raw = raw_pdf_bytes
+        pdf_hash = effective_pdf_sha256 or ""
+        attachment_name = Path(uploaded_pdf_name or pdf_path.name).name
+    else:
+        pdf_path = generate_circular_pdf(
+            draft,
+            subject=clean_subject,
+            body=clean_body,
+            output_dir=cfg.circulars_dir,
+            institution_name=cfg.institution_name,
+            assets_dir=cfg.assets_dir,
+            demo_mark=cfg.demo_mark,
+        )
+        pdf_raw = pdf_path.read_bytes()
+        pdf_hash = hashlib.sha256(pdf_raw).hexdigest()
+        attachment_name = pdf_path.name
+
+    pdf_b64 = base64.b64encode(pdf_raw).decode("ascii")
 
     post_fn = request_fn or requests.post
     total = len(effective_recipients)
@@ -311,7 +403,7 @@ def send_circular(
             subject=clean_subject,
             body=clean_body,
             pdf_b64=pdf_b64,
-            pdf_filename=pdf_path.name,
+            pdf_filename=attachment_name,
             is_test=is_test,
         )
         ok, err_reason = _send_brevo_request(
@@ -353,7 +445,7 @@ def send_circular(
                     subject=clean_subject,
                     body=clean_body,
                     pdf_b64=pdf_b64,
-                    pdf_filename=pdf_path.name,
+                    pdf_filename=attachment_name,
                     is_test=False,
                 )
                 single_ok, single_err = _send_brevo_request(
@@ -397,10 +489,17 @@ def send_circular(
         is_test=is_test,
         pdf_path=str(pdf_path),
         recipient_results=recipient_results,
+        pdf_hash=pdf_hash,
+        pdf_name=attachment_name,
+        departments=selected_departments,
+        years=selected_years,
+        is_uploaded=effective_is_uploaded,
+        source_page=source_page,
     )
     clean_prefix = (cfg.ref_prefix or "").strip().strip("/")
     should_increment_serial = (
-        not is_test
+        not effective_is_uploaded
+        and not is_test
         and sent_count > 0
         and bool(clean_prefix)
         and (draft is None or draft.ref_no.strip().startswith(clean_prefix))

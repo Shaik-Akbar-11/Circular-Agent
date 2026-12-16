@@ -1,4 +1,4 @@
-"""Tests for SQLite CRUD, 24-hour recipient counter, and session persistence."""
+"""Tests for SQLite history, 24-hour recipient counter, session persistence, and no saved-recipient code."""
 
 from __future__ import annotations
 
@@ -7,28 +7,19 @@ from pathlib import Path
 
 import pytest
 
+import db
 from config import ConfigError, load_config
 from db import (
-    add_recipients,
     clear_session_state,
     consume_token,
-    create_group,
-    delete_group,
-    delete_recipient,
-    get_group_recipients,
-    get_recipients_for_groups,
+    get_connection,
     get_send_history,
     get_send_recipients_log,
     get_sent_count_last_24h,
-    get_total_recipient_count,
     init_db,
-    list_groups,
-    list_recipients,
     load_session_state,
     record_send,
-    rename_group,
     save_session_state,
-    update_recipient_email,
 )
 
 
@@ -49,7 +40,6 @@ def test_config_validation_brevo_and_gmail_fallback(monkeypatch: pytest.MonkeyPa
     assert "test-key" not in repr(cfg)
     assert "xkeysib-secret-123" not in repr(cfg)
 
-    # Falls back to GMAIL_ADDRESS if BREVO_SENDER_EMAIL is omitted
     monkeypatch.delenv("BREVO_SENDER_EMAIL", raising=False)
     monkeypatch.setenv("GMAIL_ADDRESS", "LegacySender@Gmail.com")
     cfg_fallback = load_config(load_dotenv_file=False)
@@ -70,57 +60,32 @@ def test_config_missing_or_invalid_brevo_raises(monkeypatch: pytest.MonkeyPatch)
     assert "GMAIL_APP_PASSWORD" not in msg
 
 
-def test_group_and_recipient_crud(tmp_path: Path) -> None:
+def test_no_saved_recipients_functions_and_tables_preserved(tmp_path: Path) -> None:
     db_path = tmp_path / "test.db"
     init_db(db_path)
 
-    gid = create_group(db_path, "3rd Year IT")
-    with pytest.raises(ValueError):
-        create_group(db_path, "3rd year it")
+    for removed in (
+        "create_group",
+        "list_groups",
+        "add_recipients",
+        "get_group_recipients",
+        "list_recipients",
+        "get_total_recipient_count",
+    ):
+        assert not hasattr(db, removed)
 
-    res = add_recipients(
-        db_path,
-        ["A@edu.in", "b@edu.in", "a@edu.in", "bad-email"],
-        group_name="3rd year it",
-    )
-    assert res["valid_count"] == 2
-    assert res["added_count"] == 2
-    assert res["duplicate_count"] == 1
-    assert res["invalid"] == ["bad-email"]
-    assert res["group_name"] == "3rd Year IT"
-
-    canonical, emails = get_group_recipients(db_path, "3RD YEAR IT")
-    assert canonical == "3rd Year IT"
-    assert emails == ["a@edu.in", "b@edu.in"]
-
-    groups = list_groups(db_path)
-    assert len(groups) == 1
-    assert groups[0]["member_count"] == 2
-
-    rename_group(db_path, gid, "IT-3")
-    assert get_recipients_for_groups(db_path, ["it-3"]) == ["a@edu.in", "b@edu.in"]
-
-    recs = list_recipients(db_path, search="a@")
-    assert len(recs) == 1
-    update_recipient_email(db_path, recs[0]["id"], "A_NEW@edu.in")
-    assert get_total_recipient_count(db_path) == 2
-    assert get_recipients_for_groups(db_path, ["IT-3"]) == ["a_new@edu.in", "b@edu.in"]
-
-    # Merging into an existing email preserves membership without duplicates
-    recs_all = list_recipients(db_path)
-    a_id = next(r["id"] for r in recs_all if r["email"] == "a_new@edu.in")
-    update_recipient_email(db_path, a_id, "b@edu.in")
-    assert get_total_recipient_count(db_path) == 1
-
-    b_id = list_recipients(db_path)[0]["id"]
-    delete_recipient(db_path, b_id)
-    assert get_total_recipient_count(db_path) == 0
-
-    delete_group(db_path, gid)
-    assert list_groups(db_path) == []
+    # Existing DB tables are preserved without dropping anything
+    with get_connection(db_path) as conn:
+        tables = {
+            r["name"]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+    assert {"groups", "recipients", "group_members", "send_history", "app_session"}.issubset(tables)
 
 
-def test_history_and_24h_counter(tmp_path: Path) -> None:
+def test_history_and_24h_counter_and_uploaded_metadata(tmp_path: Path) -> None:
     db_path = tmp_path / "test.db"
     init_db(db_path)
 
@@ -157,6 +122,12 @@ def test_history_and_24h_counter(tmp_path: Path) -> None:
             {"email": "bad@edu.in", "status": "failed", "error_reason": "550 unknown"},
         ],
         timestamp=recent_ts_1,
+        pdf_hash="abc123def456",
+        pdf_name="exam_notice.pdf",
+        departments=["IT", "CSE"],
+        years=["3rd year"],
+        is_uploaded=True,
+        source_page="Dashboard",
     )
     record_send(
         db_path,
@@ -179,6 +150,14 @@ def test_history_and_24h_counter(tmp_path: Path) -> None:
     assert history[0]["subject"] == "Test Send"
     assert history[0]["is_test"] is True
 
+    uploaded_row = history[1]
+    assert uploaded_row["is_uploaded"] is True
+    assert uploaded_row["pdf_hash"] == "abc123def456"
+    assert uploaded_row["pdf_name"] == "exam_notice.pdf"
+    assert uploaded_row["departments"] == ["IT", "CSE"]
+    assert uploaded_row["years"] == ["3rd year"]
+    assert uploaded_row["source_page"] == "Dashboard"
+
     logs = get_send_recipients_log(db_path, send_id)
     assert len(logs) == 2
     assert logs[1]["status"] == "failed"
@@ -195,11 +174,11 @@ def test_session_persistence_and_single_use_tokens(tmp_path: Path) -> None:
         "messages": [{"role": "user", "parts": [{"text": "Hello"}]}],
         "display_messages": [{"role": "user", "content": "Hello"}],
         "draft_subject": "Hackathon Notice",
-        "draft_body": "Dear Students,\n\nJoin us.",
-        "selected_groups": ["3rd Year IT"],
-        "extra_recipients_text": "extra@edu.in",
-        "pending_question": "What is the venue?",
-        "pending_tool_state": {"call_id": "1"},
+        "draft_body": "Join us.",
+        "selected_groups": [],
+        "extra_recipients_text": "",
+        "pending_question": None,
+        "pending_tool_state": None,
         "pending_send_ready": True,
         "test_mode": False,
     }
@@ -207,8 +186,6 @@ def test_session_persistence_and_single_use_tokens(tmp_path: Path) -> None:
     restored = load_session_state(db_path)
     assert restored is not None
     assert restored["draft_subject"] == "Hackathon Notice"
-    assert restored["selected_groups"] == ["3rd Year IT"]
-    assert restored["pending_question"] == "What is the venue?"
     assert restored["pending_send_ready"] is True
     assert restored["test_mode"] is False
 

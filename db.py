@@ -276,326 +276,23 @@ def init_db(db_path: Path | str) -> None:
             );
             """
         )
-
-
-def create_group(db_path: Path | str, name: str) -> int:
-    """Create a recipient group; raises ValueError if blank or duplicate."""
-    clean_name = name.strip()
-    if not clean_name:
-        raise ValueError("Group name cannot be empty.")
-    with get_connection(db_path) as conn:
-        existing = conn.execute(
-            "SELECT id FROM groups WHERE LOWER(name) = LOWER(?)", (clean_name,)
-        ).fetchone()
-        if existing is not None:
-            raise ValueError(f"Group '{clean_name}' already exists.")
-        cur = conn.execute(
-            "INSERT INTO groups (name, created_at) VALUES (?, ?)",
-            (clean_name, _utc_now_iso()),
+        existing_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(send_history)").fetchall()
+        }
+        migrations = (
+            ("pdf_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("pdf_name", "TEXT NOT NULL DEFAULT ''"),
+            ("departments_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("years_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("is_uploaded", "INTEGER NOT NULL DEFAULT 0"),
+            ("source_page", "TEXT NOT NULL DEFAULT ''"),
         )
-        return int(cur.lastrowid)
-
-
-def get_or_create_group(db_path: Path | str, name: str) -> tuple[int, str]:
-    """Fetch existing group (case-insensitive) or create it; returns (id, canonical_name)."""
-    clean_name = name.strip()
-    if not clean_name:
-        raise ValueError("Group name cannot be empty.")
-    with get_connection(db_path) as conn:
-        row = conn.execute(
-            "SELECT id, name FROM groups WHERE LOWER(name) = LOWER(?)", (clean_name,)
-        ).fetchone()
-        if row is not None:
-            return int(row["id"]), str(row["name"])
-        cur = conn.execute(
-            "INSERT INTO groups (name, created_at) VALUES (?, ?)",
-            (clean_name, _utc_now_iso()),
-        )
-        return int(cur.lastrowid), clean_name
-
-
-def rename_group(db_path: Path | str, group_id: int, new_name: str) -> None:
-    """Rename a group by ID."""
-    clean_name = new_name.strip()
-    if not clean_name:
-        raise ValueError("Group name cannot be empty.")
-    with get_connection(db_path) as conn:
-        conflict = conn.execute(
-            "SELECT id FROM groups WHERE LOWER(name) = LOWER(?) AND id != ?",
-            (clean_name, group_id),
-        ).fetchone()
-        if conflict is not None:
-            raise ValueError(f"Group '{clean_name}' already exists.")
-        cur = conn.execute(
-            "UPDATE groups SET name = ? WHERE id = ?", (clean_name, group_id)
-        )
-        if cur.rowcount == 0:
-            raise ValueError(f"Group id {group_id} not found.")
-
-
-def delete_group(db_path: Path | str, group_id: int) -> None:
-    """Delete a group by ID (memberships cascade)."""
-    with get_connection(db_path) as conn:
-        conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
-
-
-def list_groups(db_path: Path | str) -> list[dict[str, Any]]:
-    """Return all groups with member counts ordered alphabetically."""
-    with get_connection(db_path) as conn:
-        rows = conn.execute(
-            """
-            SELECT g.id, g.name, g.created_at, COUNT(gm.recipient_id) AS member_count
-            FROM groups g
-            LEFT JOIN group_members gm ON gm.group_id = g.id
-            GROUP BY g.id, g.name, g.created_at
-            ORDER BY LOWER(g.name) ASC
-            """
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-
-def add_recipients(
-    db_path: Path | str,
-    emails: list[str],
-    group_name: str | None = None,
-    group_id: int | None = None,
-) -> dict[str, Any]:
-    """Validate, normalize, store emails, and optionally assign them to a group."""
-    parsed = _dedupe_and_classify(emails)
-    now = _utc_now_iso()
-    added_count = 0
-    linked_count = 0
-    resolved_group_name: str | None = None
-
-    with get_connection(db_path) as conn:
-        target_group_id: int | None = None
-        if group_id is not None:
-            row = conn.execute(
-                "SELECT id, name FROM groups WHERE id = ?", (group_id,)
-            ).fetchone()
-            if row is None:
-                raise ValueError(f"Group id {group_id} not found.")
-            target_group_id = int(row["id"])
-            resolved_group_name = str(row["name"])
-        elif group_name is not None and group_name.strip():
-            clean = group_name.strip()
-            row = conn.execute(
-                "SELECT id, name FROM groups WHERE LOWER(name) = LOWER(?)", (clean,)
-            ).fetchone()
-            if row is None:
-                cur = conn.execute(
-                    "INSERT INTO groups (name, created_at) VALUES (?, ?)",
-                    (clean, now),
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                conn.execute(
+                    f"ALTER TABLE send_history ADD COLUMN {col_name} {col_def}"
                 )
-                target_group_id = int(cur.lastrowid)
-                resolved_group_name = clean
-            else:
-                target_group_id = int(row["id"])
-                resolved_group_name = str(row["name"])
-
-        for email in parsed.valid:
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO recipients (email, created_at) VALUES (?, ?)",
-                (email, now),
-            )
-            if cur.rowcount == 1:
-                added_count += 1
-            if target_group_id is not None:
-                rec_row = conn.execute(
-                    "SELECT id FROM recipients WHERE email = ?", (email,)
-                ).fetchone()
-                if rec_row is not None:
-                    link_cur = conn.execute(
-                        "INSERT OR IGNORE INTO group_members (group_id, recipient_id) VALUES (?, ?)",
-                        (target_group_id, int(rec_row["id"])),
-                    )
-                    if link_cur.rowcount == 1:
-                        linked_count += 1
-
-    return {
-        "valid_count": len(parsed.valid),
-        "added_count": added_count,
-        "linked_count": linked_count,
-        "duplicate_count": parsed.duplicate_count,
-        "invalid": parsed.invalid,
-        "group_name": resolved_group_name,
-    }
-
-
-def get_group_recipients(
-    db_path: Path | str, group_name: str
-) -> tuple[str | None, list[str]]:
-    """Return (canonical_group_name, emails) for a group (case-insensitive)."""
-    clean = group_name.strip()
-    if not clean:
-        return None, []
-    with get_connection(db_path) as conn:
-        grp = conn.execute(
-            "SELECT id, name FROM groups WHERE LOWER(name) = LOWER(?)", (clean,)
-        ).fetchone()
-        if grp is None:
-            return None, []
-        rows = conn.execute(
-            """
-            SELECT r.email
-            FROM recipients r
-            JOIN group_members gm ON gm.recipient_id = r.id
-            WHERE gm.group_id = ?
-            ORDER BY r.email ASC
-            """,
-            (int(grp["id"]),),
-        ).fetchall()
-        return str(grp["name"]), [str(r["email"]) for r in rows]
-
-
-def get_recipients_for_groups(
-    db_path: Path | str, group_names: list[str]
-) -> list[str]:
-    """Return unique sorted emails across all named groups (case-insensitive)."""
-    clean_names = [g.strip().lower() for g in group_names if g and g.strip()]
-    if not clean_names:
-        return []
-    placeholders = ",".join("?" for _ in clean_names)
-    with get_connection(db_path) as conn:
-        rows = conn.execute(
-            f"""
-            SELECT DISTINCT r.email
-            FROM recipients r
-            JOIN group_members gm ON gm.recipient_id = r.id
-            JOIN groups g ON g.id = gm.group_id
-            WHERE LOWER(g.name) IN ({placeholders})
-            ORDER BY r.email ASC
-            """,
-            tuple(clean_names),
-        ).fetchall()
-        return [str(r["email"]) for r in rows]
-
-
-def list_recipients(
-    db_path: Path | str,
-    *,
-    search: str = "",
-    group_id: int | None = None,
-) -> list[dict[str, Any]]:
-    """List recipients filtered by optional search query and/or group ID."""
-    like_query = f"%{search.strip().lower()}%"
-    with get_connection(db_path) as conn:
-        if group_id is not None:
-            rows = conn.execute(
-                """
-                SELECT r.id, r.email, r.created_at
-                FROM recipients r
-                JOIN group_members gm ON gm.recipient_id = r.id
-                WHERE gm.group_id = ? AND r.email LIKE ?
-                ORDER BY r.email ASC
-                """,
-                (group_id, like_query),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT r.id, r.email, r.created_at
-                FROM recipients r
-                WHERE r.email LIKE ?
-                ORDER BY r.email ASC
-                """,
-                (like_query,),
-            ).fetchall()
-
-        results: list[dict[str, Any]] = []
-        for row in rows:
-            rid = int(row["id"])
-            grp_rows = conn.execute(
-                """
-                SELECT g.id, g.name
-                FROM groups g
-                JOIN group_members gm ON gm.group_id = g.id
-                WHERE gm.recipient_id = ?
-                ORDER BY LOWER(g.name) ASC
-                """,
-                (rid,),
-            ).fetchall()
-            results.append(
-                {
-                    "id": rid,
-                    "email": str(row["email"]),
-                    "created_at": str(row["created_at"]),
-                    "groups": [{"id": int(g["id"]), "name": str(g["name"])} for g in grp_rows],
-                }
-            )
-        return results
-
-
-def update_recipient_email(
-    db_path: Path | str, recipient_id: int, new_email: str
-) -> str:
-    """Validate, normalize, and update a recipient's email address."""
-    normalized = normalize_email(new_email)
-    if not is_valid_email(normalized):
-        raise ValueError(f"Invalid email address: {new_email}")
-
-    with get_connection(db_path) as conn:
-        current = conn.execute(
-            "SELECT id FROM recipients WHERE id = ?", (recipient_id,)
-        ).fetchone()
-        if current is None:
-            raise ValueError(f"Recipient id {recipient_id} not found.")
-
-        existing = conn.execute(
-            "SELECT id FROM recipients WHERE email = ? AND id != ?",
-            (normalized, recipient_id),
-        ).fetchone()
-        if existing is not None:
-            target_id = int(existing["id"])
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO group_members (group_id, recipient_id)
-                SELECT group_id, ? FROM group_members WHERE recipient_id = ?
-                """,
-                (target_id, recipient_id),
-            )
-            conn.execute("DELETE FROM recipients WHERE id = ?", (recipient_id,))
-        else:
-            conn.execute(
-                "UPDATE recipients SET email = ? WHERE id = ?",
-                (normalized, recipient_id),
-            )
-    return normalized
-
-
-def delete_recipient(db_path: Path | str, recipient_id: int) -> None:
-    """Delete a recipient and all their group memberships."""
-    with get_connection(db_path) as conn:
-        conn.execute("DELETE FROM recipients WHERE id = ?", (recipient_id,))
-
-
-def remove_recipient_from_group(
-    db_path: Path | str, recipient_id: int, group_id: int
-) -> None:
-    """Remove a recipient from a specific group without deleting the recipient globally."""
-    with get_connection(db_path) as conn:
-        conn.execute(
-            "DELETE FROM group_members WHERE recipient_id = ? AND group_id = ?",
-            (recipient_id, group_id),
-        )
-
-
-def assign_recipient_to_group(
-    db_path: Path | str, recipient_id: int, group_id: int
-) -> None:
-    """Assign an existing recipient to an existing group."""
-    with get_connection(db_path) as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO group_members (group_id, recipient_id) VALUES (?, ?)",
-            (group_id, recipient_id),
-        )
-
-
-def get_total_recipient_count(db_path: Path | str) -> int:
-    """Return total unique saved recipients."""
-    with get_connection(db_path) as conn:
-        row = conn.execute("SELECT COUNT(*) AS cnt FROM recipients").fetchone()
-        return int(row["cnt"]) if row is not None else 0
 
 
 def record_send(
@@ -611,16 +308,25 @@ def record_send(
     pdf_path: str,
     recipient_results: list[dict[str, Any]],
     timestamp: str | None = None,
+    pdf_hash: str = "",
+    pdf_name: str = "",
+    departments: list[str] | None = None,
+    years: list[str] | None = None,
+    is_uploaded: bool = False,
+    source_page: str = "",
 ) -> int:
     """Record a send event and per-recipient outcomes; returns send_id."""
     ts = timestamp or _utc_now_iso()
+    resolved_pdf_name = pdf_name or (Path(pdf_path).name if pdf_path else "")
     with get_connection(db_path) as conn:
         cur = conn.execute(
             """
             INSERT INTO send_history (
                 timestamp, subject, body, recipient_count,
-                sent_count, failed_count, status, is_test, pdf_path
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                sent_count, failed_count, status, is_test, pdf_path,
+                pdf_hash, pdf_name, departments_json, years_json, is_uploaded,
+                source_page
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ts,
@@ -632,6 +338,12 @@ def record_send(
                 status,
                 1 if is_test else 0,
                 pdf_path,
+                str(pdf_hash or ""),
+                resolved_pdf_name,
+                json.dumps(list(departments or [])),
+                json.dumps(list(years or [])),
+                1 if is_uploaded else 0,
+                str(source_page or ""),
             ),
         )
         send_id = int(cur.lastrowid)
@@ -658,7 +370,9 @@ def get_send_history(db_path: Path | str, limit: int = 20) -> list[dict[str, Any
         rows = conn.execute(
             """
             SELECT id, timestamp, subject, body, recipient_count,
-                   sent_count, failed_count, status, is_test, pdf_path
+                   sent_count, failed_count, status, is_test, pdf_path,
+                   pdf_hash, pdf_name, departments_json, years_json, is_uploaded,
+                   source_page
             FROM send_history
             ORDER BY id DESC
             LIMIT ?
@@ -669,6 +383,18 @@ def get_send_history(db_path: Path | str, limit: int = 20) -> list[dict[str, Any
         for row in rows:
             item = dict(row)
             item["is_test"] = bool(item["is_test"])
+            item["is_uploaded"] = bool(item.get("is_uploaded", 0))
+            item["pdf_hash"] = str(item.get("pdf_hash", "") or "")
+            item["pdf_name"] = str(item.get("pdf_name", "") or (Path(item["pdf_path"]).name if item.get("pdf_path") else ""))
+            item["source_page"] = str(item.get("source_page", "") or "")
+            try:
+                item["departments"] = json.loads(item.get("departments_json") or "[]")
+            except json.JSONDecodeError:
+                item["departments"] = []
+            try:
+                item["years"] = json.loads(item.get("years_json") or "[]")
+            except json.JSONDecodeError:
+                item["years"] = []
             results.append(item)
         return results
 

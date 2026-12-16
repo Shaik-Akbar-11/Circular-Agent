@@ -55,6 +55,11 @@ def main() -> None:
             title="Agent",
             icon=":material/edit_note:",
         ),
+        st.Page(
+            "pages/history_page.py",
+            title="History",
+            icon=":material/history:",
+        ),
     ]
     pg = st.navigation(pages, position="top")
     pg.run()

@@ -207,3 +207,120 @@ def test_approval_token_invalidated_when_any_structured_field_changes(
                 config=cfg,
                 request_fn=_noop_post,
             )
+
+
+def test_token_covers_pdf_sha256_departments_and_years(tmp_path: Path) -> None:
+    import hashlib
+    from circular_pdf import render_circular_pdf_bytes
+
+    cfg = _make_config(tmp_path)
+    pdf_a = render_circular_pdf_bytes(
+        CircularData(
+            subject="PDF A",
+            paragraphs=["Original circular PDF."],
+            issue_date="16.12.2026",
+            signatory="REGISTRAR",
+            addressee="All IT 1st Year",
+        )
+    )
+    pdf_b = render_circular_pdf_bytes(
+        CircularData(
+            subject="PDF B",
+            paragraphs=["Different circular PDF."],
+            issue_date="16.12.2026",
+            signatory="REGISTRAR",
+            addressee="All IT 1st Year",
+        )
+    )
+    sha_a = hashlib.sha256(pdf_a).hexdigest()
+    recipients = ["it1@edu.in"]
+    token = create_approval_token(
+        subject="Uploaded Circular",
+        body="Please find the attached circular.",
+        recipients=recipients,
+        is_test=False,
+        secret=cfg.approval_secret,
+        pdf_sha256=sha_a,
+        selected_departments=["IT"],
+        selected_years=["1st year"],
+    )
+
+    # Tampered PDF bytes fail
+    with pytest.raises(ApprovalRequiredError):
+        send_circular(
+            "Uploaded Circular",
+            "Please find the attached circular.",
+            recipients,
+            token,
+            is_test=False,
+            selected_departments=["IT"],
+            selected_years=["1st year"],
+            raw_pdf_bytes=pdf_b,
+            uploaded_pdf_name="notice.pdf",
+            config=cfg,
+            request_fn=_noop_post,
+        )
+
+    # Tampered department selection fails
+    with pytest.raises(ApprovalRequiredError):
+        send_circular(
+            "Uploaded Circular",
+            "Please find the attached circular.",
+            recipients,
+            token,
+            is_test=False,
+            selected_departments=["CSE"],
+            selected_years=["1st year"],
+            raw_pdf_bytes=pdf_a,
+            uploaded_pdf_name="notice.pdf",
+            config=cfg,
+            request_fn=_noop_post,
+        )
+
+    # Tampered year selection fails
+    with pytest.raises(ApprovalRequiredError):
+        send_circular(
+            "Uploaded Circular",
+            "Please find the attached circular.",
+            recipients,
+            token,
+            is_test=False,
+            selected_departments=["IT"],
+            selected_years=["3rd year"],
+            raw_pdf_bytes=pdf_a,
+            uploaded_pdf_name="notice.pdf",
+            config=cfg,
+            request_fn=_noop_post,
+        )
+
+    # Exact match sends verbatim PDF bytes and logs hash + metadata
+    report = send_circular(
+        "Uploaded Circular",
+        "Please find the attached circular.",
+        recipients,
+        token,
+        is_test=False,
+        selected_departments=["IT"],
+        selected_years=["1st year"],
+        raw_pdf_bytes=pdf_a,
+        uploaded_pdf_name="notice.pdf",
+        config=cfg,
+        request_fn=_noop_post,
+    )
+    assert Path(report.pdf_path).read_bytes() == pdf_a
+
+    # Single-use replay rejected
+    with pytest.raises(ApprovalRequiredError):
+        send_circular(
+            "Uploaded Circular",
+            "Please find the attached circular.",
+            recipients,
+            token,
+            is_test=False,
+            selected_departments=["IT"],
+            selected_years=["1st year"],
+            raw_pdf_bytes=pdf_a,
+            uploaded_pdf_name="notice.pdf",
+            config=cfg,
+            request_fn=_noop_post,
+        )
